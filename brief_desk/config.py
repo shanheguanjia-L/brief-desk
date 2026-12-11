@@ -1,5 +1,6 @@
 """讀設定檔（TOML），檢查每一項，錯了就用白話說哪裡錯、怎麼改。"""
 
+import math
 import os
 from pathlib import Path
 import tomllib
@@ -130,7 +131,8 @@ def parse(raw, source="設定"):
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """真的數字：不接受 true／false，也不接受 inf、nan（inf 等於沒有上限）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def project(cfg, pid):

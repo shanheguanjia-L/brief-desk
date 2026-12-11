@@ -68,19 +68,29 @@ def fingerprint(cwd):
 
 
 def overwritten_untracked(repo, commit):
-    """合併 commit 會不會蓋到主專案裡沒被 git 追蹤的檔（包括被 .gitignore 忽略的，例如 .env）。
+    """合併 commit 會不會蓋到或刪到主專案裡沒被 git 追蹤的檔（包括被 .gitignore 忽略的，例如 .env）。
 
-    git 合併時會直接覆蓋被忽略的檔，所以要自己先擋。"""
+    git 合併時會直接覆蓋被忽略的檔，所以要自己先擋。比對一律不分大小寫（Mac 預設不分），
+    也擋「改動的路徑占掉一個資料夾」（例如新增叫 data 的檔，會刪掉 data/ 底下沒追蹤的檔）。"""
     base = git(repo, "merge-base", "HEAD", commit)
-    changed = set(filter(None, git(repo, "diff", "--name-only", "-z", "--no-renames", base, commit).split("\0")))
-    untracked = set(filter(None, git(repo, "ls-files", "--others", "-z").split("\0")))
-    hits = changed & untracked
-    for path in changed:  # 也擋「改動的檔案位置現在被一個沒追蹤的資料夾或檔案占著」
-        parts = path.split("/")
-        for i in range(1, len(parts)):
+    changed = [p for p in git(repo, "diff", "--name-only", "-z", "--no-renames", base, commit).split("\0") if p]
+    untracked = [p for p in git(repo, "ls-files", "--others", "-z").split("\0") if p]
+    by_key = {}
+    for path in untracked:
+        by_key.setdefault(path.casefold(), path)
+    hits = set()
+    for path in changed:
+        key = path.casefold()
+        if key in by_key:  # 同一個檔（大小寫不同也算）
+            hits.add(by_key[key])
+        parts = key.split("/")
+        for i in range(1, len(parts)):  # 改動的檔案位置現在被一個沒追蹤的檔案占著
             prefix = "/".join(parts[:i])
-            if prefix in untracked:
-                hits.add(prefix)
+            if prefix in by_key:
+                hits.add(by_key[prefix])
+        for other_key, other in by_key.items():  # 改動的路徑底下有沒追蹤的檔
+            if other_key.startswith(key + "/"):
+                hits.add(other)
     return sorted(hits)
 
 
@@ -93,6 +103,8 @@ def merge(repo, commit, base_branch, tag, message):
     current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if current != base_branch:
         raise GitError(f"主專案現在在 {current} 分支，不是 {base_branch}。切回 {base_branch} 再合併。")
+    if is_ancestor(repo, commit, "HEAD"):
+        raise GitError("這個提交已經在主分支上了，沒有新的改動可以合併。")
     clash = overwritten_untracked(repo, commit)
     if clash:
         raise GitError("合併會蓋掉主專案裡沒被 git 追蹤的檔案（可能是你的設定或密碼檔），已拒絕：" + "、".join(clash[:10]))
@@ -103,7 +115,13 @@ def merge(repo, commit, base_branch, tag, message):
         git(repo, "merge", "--abort", check=False)
         git(repo, "tag", "-d", tag, check=False)
         raise GitError(f"合併有衝突，已放棄，主分支沒有變：{done.stdout.strip()[-300:]}")
-    return head(repo)
+    merged = head(repo)
+    # 確認真的產生了「這次的」合併提交：第二個父提交要是驗收過的那個。不是就退回原樣。
+    if git(repo, "rev-parse", f"{merged}^2", check=False) != git(repo, "rev-parse", commit):
+        git(repo, "reset", "-q", "--hard", tag)
+        git(repo, "tag", "-d", tag, check=False)
+        raise GitError("合併後找不到這次的合併提交，已退回合併前，主分支沒有變。")
+    return merged
 
 
 def revert(repo, base_branch, tag, merge_commit):

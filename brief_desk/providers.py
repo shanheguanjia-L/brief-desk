@@ -101,7 +101,8 @@ def run(provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), shou
         try:
             process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else
                                        subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       text=True, start_new_session=True, env=env)
+                                       text=True, start_new_session=True,
+                                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})})
         except OSError as exc:
             raise ProviderError(f"執行不了 {provider['command']}：{exc}") from exc
         deadline = time.monotonic() + provider.get("timeout", 1800)

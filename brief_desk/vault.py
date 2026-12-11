@@ -92,17 +92,25 @@ def load_ignore(root):
 
 
 def ignored(rel, patterns):
-    """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`*.secret.md` 都可以。"""
-    rel = rel.replace("\\", "/")
+    """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`**/私人`、`*.secret.md` 都可以。
+    不分大小寫（Mac 預設不分，寧可多擋）。"""
+    rel = rel.replace("\\", "/").casefold()
     parts = rel.split("/")
     for raw in patterns:
-        pattern = raw.strip().lstrip("/").rstrip("/")
+        pattern = raw.strip().rstrip("/").casefold()
+        anywhere = False
+        while pattern.startswith("**/"):  # 「任何一層底下」
+            pattern, anywhere = pattern[3:], True
+        pattern = pattern.lstrip("/")
         if not pattern:
             continue
         if "/" in pattern:
-            if rel == pattern or rel.startswith(pattern + "/") or fnmatch.fnmatch(rel, pattern) \
-                    or fnmatch.fnmatch(rel, pattern + "/*"):
-                return True
+            starts = range(len(parts)) if anywhere else [0]
+            for i in starts:
+                tail = "/".join(parts[i:])
+                if tail == pattern or tail.startswith(pattern + "/") or fnmatch.fnmatch(tail, pattern) \
+                        or fnmatch.fnmatch(tail, pattern + "/*"):
+                    return True
         elif any(fnmatch.fnmatch(part, pattern) for part in parts):
             return True
     return False

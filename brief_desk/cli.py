@@ -139,6 +139,9 @@ def cmd_doctor(args):
                                   check=False) != ""
             line(has_base, f"專案 {project['id']} 的主分支 {project['base_branch']}"
                  + ("" if has_base else " 不存在（至少要有一個提交）"))
+            if not (Path(project["path"]) / ".gitignore").exists():
+                print(f"! 專案 {project['id']} 沒有 .gitignore：AI 跑測試留下的快取、紀錄檔可能被一起提交，"
+                      "合併前請看清楚改動")
     if cfg["telegram"]["enabled"]:
         try:
             telegram.load(cfg["telegram"]["token_file"])
@@ -187,6 +190,15 @@ def cmd_serve(args):
     return 0
 
 
+def _interrupted(desk, task_id):
+    """命令列被 Ctrl-C：把任務標成中斷（不留在「進行中」卡住），告訴使用者怎麼接續。"""
+    current = desk.store.load(task_id)["status"]
+    if current in harness.ACTIVE:
+        desk._set(task_id, "interrupted", "命令列被中斷（Ctrl-C）", interrupted_from=current, runner=None)
+    print(f"\n已中斷。要繼續：brief-desk resume {task_id}；不要了：brief-desk cancel {task_id}")
+    return 130
+
+
 def cmd_submit(args):
     desk = _desk()
     if not desk.cfg["projects"]:
@@ -194,9 +206,13 @@ def cmd_submit(args):
         return 2
     project = args.project or desk.suggest(args.sentence, 1)[0]["id"]
     task = desk.create(args.sentence, project)
-    task = desk.draft(task["id"])
+    try:
+        task = desk.draft(task["id"])
+    except KeyboardInterrupt:
+        return _interrupted(desk, task["id"])
     if task["status"] != "draft_ready":
         return 1
+    print(f"\n任務 {task['id']}")
     if not args.yes:
         answer = input("\n交出去嗎？[y=交出去／o=用原句／其他=取消] ").strip().lower()
         if answer not in ("y", "o"):
@@ -210,10 +226,7 @@ def cmd_submit(args):
     try:
         task = desk.work(task["id"])
     except KeyboardInterrupt:
-        current = desk.store.load(task["id"])["status"]
-        desk._set(task["id"], "interrupted", "命令列被中斷（Ctrl-C）", interrupted_from=current, runner=None)
-        print(f"\n已中斷。要繼續：brief-desk resume {task['id']}")
-        return 130
+        return _interrupted(desk, task["id"])
     print(f"\n任務 {task['id']}：{harness.STATUS_TEXT[task['status']]}")
     return 0
 
@@ -246,7 +259,15 @@ def cmd_action(args):
             how = desk.resume(args.task)
             if how in ("work", "review"):
                 task = desk.work(args.task, how == "review")
-                print(harness.STATUS_TEXT[task["status"]])
+            elif how == "draft":
+                task = desk.store.load(args.task)
+                print(desk.preview_text(task))
+                print(f"\n要交出去：brief-desk dispatch {args.task}（加 --original 用原句）；"
+                      f"不要了：brief-desk cancel {args.task}")
+            task = desk.store.load(args.task)
+            print(f"任務 {args.task}：{harness.STATUS_TEXT[task['status']]}")
+    except KeyboardInterrupt:
+        return _interrupted(desk, args.task)
     except (harness.TaskError, gitops.GitError) as exc:
         print(exc, file=sys.stderr)
         return 1

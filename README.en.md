@@ -65,6 +65,9 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 - The UI is in Traditional Chinese.
 - Notes that are not UTF-8, symlinks, and files that look like they contain secrets are never sent (they are listed as skipped).
 - Tasks interrupted by a restart or Ctrl-C wait for `brief-desk resume <id>`; nothing is re-run on its own.
+- New files created by checks (caches, logs) are cleaned and never merged, but files the AI leaves while implementing are committed: keep a complete `.gitignore` (`doctor` warns when there is none).
+- A task that passes review without changing any file ends as "no change"; there is nothing to merge.
+- The leak scan guards against slips, not against someone determined: deliberately encrypted or rewritten text will get through. Words shorter than 5 characters are matched only as written.
 
 ## Development
 

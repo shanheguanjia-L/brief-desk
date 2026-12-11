@@ -13,15 +13,25 @@
 找不到任何清單時只掃金鑰，並印出警告。
 
 為了抓「藏起來」的字，每段內容都會用多種方式看：UTF-8、UTF-16、Big5、
-URL 編碼還原、\\u 跳脫還原、去掉所有空白換行後（字被拆成兩行），以及 base64／hex 解碼。
+URL 編碼還原、\\u 跳脫還原、HTML 實體還原、全形轉半形、去掉零寬字元、
+只留字母數字（字被空白、換行、連字號拆開）、倒過來寫、ROT13，以及 base64／hex 解碼。
+壓縮檔（zip、Office 的 docx／xlsx／pptx、gzip）會解開來掃裡面的每個檔。
+
+這是「防手滑」，不是防有心人：刻意加密或改寫的內容一定掃不到。
 """
 
+import codecs
+import gzip
+import html
+import io
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import unicodedata
 import urllib.parse
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -53,16 +63,65 @@ def decodings(data):
     return texts
 
 
+_ZERO_WIDTH = re.compile("[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]")
+
+
+def squeeze(text):
+    """只留字母和數字（全形轉半形、不分大小寫）：抓被空白、換行、連字號、零寬字元拆開的字。"""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum()).casefold()
+
+
 def variants(text):
     yield text
     yield urllib.parse.unquote(text)
     yield _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    yield html.unescape(text)
+    yield unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", text))
     yield re.sub(r"\s+", "", text)
+    yield codecs.encode(text, "rot13")
+
+
+def unpacked(data, depth=0):
+    """壓縮檔裡的每個檔：(名字, 內容)。只解兩層、每個最多 20 MB，避免被壓縮炸彈拖垮。"""
+    if depth > 1:
+        return
+    if data[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for info in archive.infolist():
+                    if info.is_dir() or info.file_size > 20_000_000:
+                        continue
+                    inner = archive.read(info)
+                    yield info.filename, inner
+                    yield from unpacked(inner, depth + 1)
+        except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
+            return
+    elif data[:2] == b"\x1f\x8b":
+        try:
+            inner = gzip.GzipFile(fileobj=io.BytesIO(data)).read(20_000_000)
+        except (OSError, EOFError):
+            return
+        yield "（gzip 內容）", inner
+        yield from unpacked(inner, depth + 1)
+
+
+PUBLIC_NAMES = []
 
 
 def check_blob(label, data, words, problems, secrets=True):
+    for inner_name, inner in unpacked(data):
+        check_blob(f"{label} 裡的壓縮內容", inner_name.encode() + b"\n" + inner, words, problems, secrets)
+    squeezed_words = [(w, squeeze(w)) for w in words]
+    squeezed_words = [(w, s) for w, s in squeezed_words if len(s) >= 5]  # 太短的字拆開比對會巧合撞到
     seen = set()
     for decoded in decodings(data):
+        flat = squeeze(re.sub(r"<[^>]{0,200}>", "", html.unescape(decoded)))  # 也拿掉 XML／HTML 標籤（Office 檔會把字拆在標籤之間）
+        for public in PUBLIC_NAMES:  # 倉庫自己公開的提交身分，不算外流
+            flat = flat.replace(public, "")
+        for candidate in (flat, flat[::-1], codecs.encode(flat, "rot13")):
+            if any(s in candidate for _, s in squeezed_words):
+                problems.add(f"{label}：敏感字（藏在拆字、反寫或改寫裡）")
+                break
         for text in variants(decoded):
             if text in seen:
                 continue
@@ -83,6 +142,7 @@ def main(argv):
         print("警告：沒讀到敏感字清單，這次只掃金鑰。", file=sys.stderr)
     problems = set()
     identity = git("config", "user.email").decode().strip() + " " + git("config", "user.name").decode().strip()
+    PUBLIC_NAMES.extend(squeeze(p) for p in identity.replace("@", " ").split() if len(squeeze(p)) >= 5)
     check_blob("git 身分", identity.encode(), words, problems, secrets=False)
 
     if "--message" in argv:
@@ -94,10 +154,15 @@ def main(argv):
             check_blob(f"提交 {commit[:8]} 的作者或訊息", meta, words, problems)
             files = git("show", "--name-only", "--format=", commit).decode().split("\n")
             check_blob(f"提交 {commit[:8]} 的檔名", "\n".join(files).encode(), words, problems)
-            patch = git("show", "--format=", "--binary", commit)
-            check_blob(f"提交 {commit[:8]} 的內容", patch, words, problems)
+        # 每個版本的每個檔都掃（包括後來被刪掉的、二進位檔、壓縮檔）
+        for number, line in enumerate(git("rev-list", "--objects", "--all").decode().split("\n"), 1):
+            obj = line.split(" ", 1)[0]
+            if obj and git("cat-file", "-t", obj).strip() == b"blob":
+                check_blob(f"歷史裡第 {number} 個檔案版本", git("cat-file", "-p", obj), words, problems)
+        refs = git("for-each-ref", "--format=%(refname)").decode()
+        check_blob("分支或標籤的名稱", refs.encode(), words, problems, secrets=False)
         for tag in filter(None, git("tag", "-l").decode().split("\n")):
-            check_blob(f"標籤 {tag}", git("cat-file", "-p", tag), words, problems)
+            check_blob("一個標籤的內容", git("cat-file", "-p", tag), words, problems)
     else:
         staged = "--staged" in argv
         if staged:

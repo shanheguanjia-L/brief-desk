@@ -34,7 +34,7 @@ STATUS_TEXT = {
     "checking": "自動檢查中", "reviewing": "驗收中", "ready": "等你決定要不要合併", "merging": "合併中",
     "merged": "已合併", "reverted": "已還原", "failed": "沒過（次數用完）", "cancelled": "已取消",
     "stopped": "已停止", "budget_stopped": "到花費上限，已停", "interrupted": "中斷（服務重啟），等你接續",
-    "stale": "驗收後又被改過，證據失效", "error": "出錯",
+    "stale": "驗收後又被改過，證據失效", "error": "出錯", "no_change": "驗收通過，但沒有改任何檔（不用合併）",
 }
 
 
@@ -126,9 +126,11 @@ class Desk:
         return task
 
     def _claim(self, task_id):
-        """記下現在是哪個行程在跑這件，重啟檢查時才分得出它是真的中斷還是別的行程正在跑。"""
+        """記下現在是哪個行程在跑這件，重啟檢查時才分得出它是真的中斷還是別的行程正在跑。
+
+        除了行程編號也記啟動時間：編號會被重複使用（例如容器重啟後服務又拿到同一個編號）。"""
         with self.store.edit(task_id) as task:
-            task["runner"] = {"pid": os.getpid(), "host": socket.gethostname()}
+            task["runner"] = {"pid": os.getpid(), "host": socket.gethostname(), "started": RUNNER_STARTED}
 
     @staticmethod
     def _alive(task):
@@ -140,7 +142,10 @@ class Desk:
         except ProcessLookupError:
             return False
         except PermissionError:
-            return True
+            pass
+        started = runner.get("started")
+        if started is not None and started != process_started(runner["pid"]):
+            return False  # 同一個編號，但已經是另一個行程
         return True
 
     def _stop_flag(self, task_id):
@@ -168,7 +173,7 @@ class Desk:
             else:
                 self._charge(task_id, provider, cost, provider["kind"] != "claude")
             raise
-        except providers.Stopped:
+        except (providers.Stopped, KeyboardInterrupt):  # 被停止或 Ctrl-C：不知道花了多少，用估算值記帳
             self._charge(task_id, provider, provider["estimated_usd_per_run"], True)
             raise
         self._charge(task_id, provider, result.cost_usd, result.estimated)
@@ -339,7 +344,15 @@ class Desk:
             review_only = False
             self._set(task_id, "checking")
             checks = self._run_checks(project, task["worktree"])
-            gitops.commit_all(task["worktree"], "brief-desk：自動檢查產生的改動")  # 檢查若改了檔，也要被驗到
+            # 檢查新產生的檔（快取、紀錄檔、測試資料庫）不該合併進你的專案：清掉並記下來。
+            # 檢查改到既有的檔（例如自動排版）就提交，讓驗收員看得到。
+            leftovers = gitops.git(task["worktree"], "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+            leftovers = [p for p in leftovers if p]
+            if leftovers:
+                gitops.git(task["worktree"], "clean", "-fdq")
+                with self.store.edit(task_id) as t:
+                    self._log(t, "自動檢查產生的新檔已清掉（不合併）：" + "、".join(leftovers[:10]))
+            gitops.commit_all(task["worktree"], "brief-desk：自動檢查改到的檔")
             # 先鎖定「要驗的是哪個提交、長什麼樣子」，驗完再比一次：驗收途中有任何變動就不算數。
             reviewed = gitops.head(task["worktree"])
             before = gitops.fingerprint(task["worktree"])
@@ -367,7 +380,8 @@ class Desk:
         results = []
         for argv in project["checks"]:
             try:
-                done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=900)
+                done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=900,
+                                      env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
                 output, code = (done.stdout + done.stderr)[-3000:], done.returncode
             except (OSError, subprocess.TimeoutExpired) as exc:
                 output, code = str(exc), -1
@@ -396,6 +410,13 @@ class Desk:
         return "\n".join(parts)[:6000]
 
     def _ready(self, task_id, project, checks):
+        task = self.store.load(task_id)
+        if not gitops.git(project["path"], "diff", "--name-only", task["base"], task["reviewed_commit"]):
+            # 什麼都沒改：沒有東西可以合併，也就不會有合併提交可以還原。
+            task = self._set(task_id, "no_change", "驗收通過，但這次沒有改任何檔，不需要合併")
+            self._record(task_id)
+            self.notify(f"任務 {task_id} 驗收通過，但沒有改任何檔，所以不用合併。\n{DISCLAIMER}", task_id)
+            return task
         no_checks = "這個專案沒設自動檢查，只有 AI 驗收。\n" if not checks else ""
         task = self._set(task_id, "ready", "驗收通過，等你決定要不要合併")
         if project["auto_merge"] and not project["sensitive"]:
@@ -452,7 +473,7 @@ class Desk:
         task = self.store.load(task_id)
         if task["status"] in ACTIVE and self._alive(task):
             raise TaskError("這件正在跑，請先按停止。")
-        if task["status"] in ("merged", "reverted", "cancelled"):
+        if task["status"] in ("merged", "reverted", "cancelled", "no_change"):
             raise TaskError(f"這件已經「{STATUS_TEXT[task['status']]}」。")
         return self._set(task_id, "cancelled", "已取消；工作分支保留，沒有刪任何東西。")
 
@@ -533,6 +554,18 @@ class Desk:
     def spent(self):
         return {"today": round(self.ledger.spent_today(), 2), "per_day": self.cfg["budget"]["per_day_usd"],
                 "per_task": self.cfg["budget"]["per_task_usd"]}
+
+
+def process_started(pid):
+    """行程的啟動時間（文字），拿不到就回 None。macOS 和 Linux 的 ps 都支援 lstart。"""
+    try:
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() or None
+
+
+RUNNER_STARTED = process_started(os.getpid())
 
 
 @contextmanager
