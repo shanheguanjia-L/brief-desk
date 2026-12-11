@@ -166,6 +166,18 @@ class Desk:
             task["runner"] = {"pid": os.getpid(), "host": socket.gethostname()}
         return True
 
+    def _claim_when_settled(self, task_id, status):
+        """人按的按鈕用：這件已經是 status（例如「等你合併」），只是流程還在送通知收尾，就等它最多 10 秒；
+        不是這個狀態就馬上回答，不要卡住 Telegram。"""
+        for _ in range(100):
+            try:
+                return self._claim(task_id, reentrant=False)
+            except TaskError:
+                if task_id not in self._held or self.store.load(task_id)["status"] != status:
+                    raise
+                time.sleep(0.1)
+        raise TaskError("這件正在處理中，請等它做完。")
+
     def _release(self, task_id):
         with self._held_lock:
             handle = self._held.pop(task_id, None)
@@ -320,7 +332,7 @@ class Desk:
     # ---- 交出去之後 ---------------------------------------------------------------------
     def dispatch(self, task_id, use_original=False):
         """交出去：從這一刻起就拿著「正在跑」鎖（排隊中也算），接著要呼叫 work()，work 結束時放鎖。"""
-        mine = self._claim(task_id, reentrant=False)  # 網頁和 Telegram 同時按，只有一個算數
+        mine = self._claim_when_settled(task_id, "draft_ready")  # 網頁和 Telegram 同時按，只有一個算數
         try:
             return self._dispatch(task_id, use_original)
         except BaseException:
@@ -371,6 +383,10 @@ class Desk:
                     return task
                 except (gitops.GitError, providers.ProviderError, OSError) as exc:
                     task = self._set(task_id, "error", f"出錯：{exc}")
+                    if task["status"] == "cancelled":  # 已取消：不改狀態、不發通知，只把原因記下來
+                        with self.store.edit(task_id) as t:
+                            self._log(t, f"取消後收尾時出錯（不影響，任務維持已取消）：{exc}")
+                        return self.store.load(task_id)
                     self.notify(f"任務 {task_id} 出錯：{exc}", task_id, [("接續", "resume"), ("取消", "cancel")])
                     return task
         finally:
@@ -509,19 +525,7 @@ class Desk:
     # ---- 人按的按鈕 ----------------------------------------------------------------------
     def approve(self, task_id, auto=False):
         # 合併中也算「正在跑」：別的行程不能同時接續或再合併；人按的連點兩下也只做一次
-        if auto:
-            mine = self._claim(task_id)
-        else:  # 剛出現「等你合併」時流程可能還在送通知：等它最多 10 秒，不要叫人重按
-            for _ in range(100):
-                try:
-                    mine = self._claim(task_id, reentrant=False)
-                    break
-                except TaskError:
-                    if task_id not in self._held:
-                        raise
-                    time.sleep(0.1)
-            else:
-                raise TaskError("這件正在處理中，請等它做完。")
+        mine = self._claim(task_id) if auto else self._claim_when_settled(task_id, "ready")
         try:
             return self._approve(task_id, auto)
         finally:
@@ -672,7 +676,8 @@ class Desk:
         for task in self.store.all()[:limit]:
             rows.append({k: task.get(k) for k in ("id", "created", "project", "sentence", "status", "cost_usd",
                                                   "cost_estimated", "brief", "notes_used", "notes_skipped")}
-                        | {"status_text": STATUS_TEXT[task["status"]], "attempts": len(task["attempts"]),
+                        | {"cost_usd": self.ledger.spent_task(task["id"]),  # 以帳本為準，被強制關掉時也一致
+                           "status_text": STATUS_TEXT[task["status"]], "attempts": len(task["attempts"]),
                            "events": task.get("events", [])[-8:]})
         return rows
 
