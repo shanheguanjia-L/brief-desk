@@ -179,7 +179,9 @@ class Front:
             self.bot.send("已取消。")
         elif action == "resume":
             how = desk.resume(task_id)
-            if how == "draft":
+            if how in ("merged", "ready"):
+                self.bot.send(f"任務 {task_id}：{harness.STATUS_TEXT[how]}。")
+            elif how == "draft":
                 task = desk.store.load(task_id)
                 self.bot.send(desk.preview_text(task), [[(l, f"t:{a}:{task_id}") for l, a in desk.preview_buttons(task)]])
             else:

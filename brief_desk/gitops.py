@@ -50,6 +50,11 @@ def head(cwd):
     return git(cwd, "rev-parse", "HEAD")
 
 
+def is_ancestor(repo, commit, branch):
+    done = subprocess.run(["git", "merge-base", "--is-ancestor", commit, branch], cwd=repo, capture_output=True)
+    return done.returncode == 0
+
+
 def diff(repo, base, branch, limit=60000):
     text = git(repo, "diff", f"{base}...{branch}", "--stat", "--patch")
     return text if len(text) <= limit else text[:limit] + "\n…（差異太長，後面截掉）"

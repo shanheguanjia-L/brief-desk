@@ -225,7 +225,7 @@ def cmd_action(args):
             print(desk.stop(args.task))
         elif args.action == "resume":
             how = desk.resume(args.task)
-            if how != "draft":
+            if how in ("work", "review"):
                 task = desk.work(args.task, how == "review")
                 print(harness.STATUS_TEXT[task["status"]])
     except (harness.TaskError, gitops.GitError) as exc:

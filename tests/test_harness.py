@@ -139,3 +139,57 @@ class HarnessTests(Env):
         good = '{"verdict": "pass", "items": [{"criterion": "a", "ok": true}]}'
         self.assertTrue(harness.parse_verdict(good, [])["passed"])
         self.assertFalse(harness.parse_verdict(good, [{"ok": False}])["passed"])
+
+
+class RecoveryTests(Env):
+    def ready_task(self, desk):
+        task = desk.create("幫計算機加一個減法功能", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        return desk.work(task["id"])
+
+    def test_double_approve_merges_once(self):
+        desk = self.desk()
+        task = self.ready_task(desk)
+        desk.approve(task["id"])
+        with self.assertRaises(harness.TaskError):
+            desk.approve(task["id"])
+        merges = git(self.root / "demo", "log", "--merges", "--oneline").splitlines()
+        self.assertEqual(len(merges), 1)
+
+    def test_interrupted_merge_is_settled_without_calling_ai(self):
+        desk = self.desk()
+        task = self.ready_task(desk)
+        desk.approve(task["id"])
+        with desk.store.edit(task["id"]) as t:  # 假裝合併完成前服務當掉
+            t["status"] = "merging"
+            t.pop("merge_commit")
+        again = self.desk()
+        again.recover()
+        calls = len(self.ai.calls)
+        self.assertEqual(again.resume(task["id"]), "merged")
+        self.assertEqual(len(self.ai.calls), calls)
+        again.revert(task["id"])
+        self.assertNotIn("def sub", (self.root / "demo" / "calc.py").read_text())
+
+    def test_interrupted_review_resumes_with_review_only(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        with desk.store.edit(task["id"]) as t:
+            t["status"] = "reviewing"
+        desk.recover()
+        self.assertEqual(desk.resume(task["id"]), "review")
+
+    def test_old_stop_request_does_not_kill_resumed_work(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        desk._stop_flag(task["id"]).parent.mkdir(parents=True, exist_ok=True)
+        desk._stop_flag(task["id"]).touch()
+        self.assertEqual(desk.work(task["id"])["status"], "stopped")
+        desk._stop_flag(task["id"]).touch()  # 殘留的停止要求
+        self.assertEqual(desk.resume(task["id"]), "work")
+        self.assertEqual(desk.work(task["id"])["status"], "ready")

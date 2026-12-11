@@ -150,7 +150,8 @@ class Desk:
         """服務啟動時：上次跑到一半的任務一律標「中斷」，不自動重跑。"""
         for task in self.store.all():
             if task["status"] in ACTIVE:
-                self._set(task["id"], "interrupted", "服務重啟時這件正在跑；結果不確定，等你按「接續」。")
+                self._set(task["id"], "interrupted", "服務重啟時這件正在跑；結果不確定，等你按「接續」。",
+                          interrupted_from=task["status"])
                 self.notify(f"任務 {task['id']} 在服務重啟時中斷了，要繼續請按接續。", task["id"],
                             [("接續", "resume"), ("取消", "cancel")])
 
@@ -350,14 +351,19 @@ class Desk:
 
     # ---- 人按的按鈕 ----------------------------------------------------------------------
     def approve(self, task_id, auto=False):
-        task = self.store.load(task_id)
-        if task["status"] != "ready":
-            raise TaskError(f"這件現在是「{STATUS_TEXT[task['status']]}」，不能合併。")
-        project = self.project(task["project"])
-        if gitops.fingerprint(task["worktree"]) != task.get("fingerprint"):
-            self._set(task_id, "stale", "驗收後工作分支被改過，驗收證據失效，要重新驗收才能合併。")
+        with self.store.edit(task_id) as task:  # 鎖住再換狀態：同時按兩次合併，只有一次會成功
+            if task["status"] != "ready":
+                raise TaskError(f"這件現在是「{STATUS_TEXT[task['status']]}」，不能合併。")
+            if gitops.fingerprint(task["worktree"]) != task.get("fingerprint"):
+                task["status"] = "stale"
+                self._log(task, "驗收後工作分支被改過，驗收證據失效，要重新驗收才能合併。")
+                stale = True
+            else:
+                task["status"] = "merging"
+                stale = False
+        if stale:
             raise TaskError("驗收後工作分支又被改過，原本的驗收不算數了。請按「重新驗收」。")
-        self._set(task_id, "merging")
+        project = self.project(task["project"])
         tag = f"brief-desk/before-{task_id}"
         try:
             merged = gitops.merge(project["path"], task["branch"], project["base_branch"], tag,
@@ -405,20 +411,46 @@ class Desk:
         raise TaskError(f"這件是「{STATUS_TEXT[task['status']]}」，不用停。")
 
     def resume(self, task_id):
-        """接續中斷、停止、出錯、沒過或證據失效的任務。不會重做已經做完的步驟。"""
+        """接續中斷、停止、出錯、沒過或證據失效的任務。不會重做已經做完的步驟。
+
+        回傳下一步：work（繼續做）、review（只重新驗收）、draft（回到確認整理結果）、
+        merged／ready（合併到一半中斷，已查清楚結果）。"""
+        self._stop_flag(task_id).unlink(missing_ok=True)  # 舊的停止要求不能影響這次
         with self.store.edit(task_id) as task:
             status = task["status"]
             if status not in ("interrupted", "stopped", "error", "failed", "stale"):
                 raise TaskError(f"這件是「{STATUS_TEXT[status]}」，不能接續。")
-            if status == "failed":
-                task["attempt_limit"] = len(task["attempts"]) + self.cfg["roles"]["max_attempts"]
-            if not task.get("work_prompt"):
+            came_from = task.pop("interrupted_from", None) if status == "interrupted" else None
+            if came_from == "merging":
+                next_step = self._settle_merge(task)
+            elif not task.get("work_prompt"):
                 task["status"] = "draft_ready"
                 self._log(task, "接續：回到等你確認整理結果")
-                return "draft"
-            task["status"] = "queued"
-            self._log(task, "接續")
-        return "review" if status == "stale" else "work"
+                next_step = "draft"
+            else:
+                if status == "failed":
+                    task["attempt_limit"] = len(task["attempts"]) + self.cfg["roles"]["max_attempts"]
+                task["status"] = "queued"
+                self._log(task, "接續")
+                next_step = "review" if status == "stale" or came_from in ("checking", "reviewing") else "work"
+        if next_step == "merged":
+            self._record(task_id)
+        return next_step
+
+    def _settle_merge(self, task):
+        """合併到一半中斷：看分支到底有沒有進主分支，不重跑任何 AI。"""
+        project = self.project(task["project"])
+        tag = f"brief-desk/before-{task['id']}"
+        done = gitops.is_ancestor(project["path"], task["branch"], project["base_branch"])
+        if done:
+            first = gitops.git(project["path"], "rev-list", "--first-parent", "--reverse",
+                               f"{tag}..{project['base_branch']}", check=False).splitlines()
+            task.update(merge_commit=first[0] if first else None, backup_tag=tag)
+        else:
+            gitops.git(project["path"], "tag", "-d", tag, check=False)
+        task["status"] = "merged" if done else "ready"
+        self._log(task, "接續：合併" + ("其實已完成" if done else "沒有完成，回到等你合併"))
+        return task["status"]
 
     def _record(self, task_id):
         try:

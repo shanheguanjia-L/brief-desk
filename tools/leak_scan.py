@@ -7,7 +7,7 @@
 
 敏感字清單放在倉庫外面（清單本身就是敏感資料）：
   環境變數 BRIEF_DESK_SENSITIVE=檔案1:檔案2
-  沒設就讀 ~/.config/brief-desk-dev/sensitive.txt
+  沒設就讀 ~/.config/brief-desk-dev/ 裡所有 .txt
 找不到任何清單時只掃金鑰，並印出警告。
 """
 
@@ -30,7 +30,7 @@ def word_lists():
     raw = os.environ.get("BRIEF_DESK_SENSITIVE")
     if raw:
         return [p for p in raw.split(os.pathsep) if p]
-    return [str(Path("~/.config/brief-desk-dev/sensitive.txt").expanduser())]
+    return sorted(str(p) for p in Path("~/.config/brief-desk-dev").expanduser().glob("*.txt"))
 
 
 def files_to_scan(staged):

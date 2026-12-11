@@ -102,7 +102,7 @@ def act(desk, action, task_id, spawn):
         return desk.stop(task_id)
     if action == "resume":
         how = desk.resume(task_id)
-        if how != "draft":
+        if how in ("work", "review"):
             spawn(desk.work, task_id, how == "review")
         return "接續中"
     raise harness.TaskError("沒有這個動作。")
