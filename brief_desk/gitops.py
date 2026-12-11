@@ -141,7 +141,10 @@ def revert(repo, base_branch, tag, merge_commit):
     if clash:
         raise GitError("還原會蓋掉主專案裡沒被 git 追蹤的檔案、或你藏起來的本機改動，已拒絕："
                        + "、".join(clash[:10]) + "。請先把這些檔搬到別處再還原。")
-    if head(repo) == merge_commit:
+    hidden = [line for line in git(repo, "ls-files", "-v", "-z").split("\0")
+              if line[:1].islower() or line[:2] == "S "]
+    # 直接回到備份標記會動到所有 assume-unchanged／skip-worktree 的檔；有這種檔就改用反向提交（只動那次改過的檔）
+    if head(repo) == merge_commit and not hidden:
         git(repo, "reset", "-q", "--hard", tag)
         return "reset"
     done = subprocess.run(["git", *_identity_args(repo), "revert", "--no-edit", "-m", "1", merge_commit],

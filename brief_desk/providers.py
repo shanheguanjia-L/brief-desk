@@ -150,11 +150,12 @@ def _wait(process, provider, stdin_text, should_stop, out_file):
             data = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
         except (ValueError, IndexError):
             data = {}
-        cost = float(data.get("total_cost_usd") or 0.0)
+        # 沒拿到 claude 的結果（例如被收掉）就是「不知道花多少」，交給呼叫的人用估算值記帳
+        cost = float(data["total_cost_usd"]) if data.get("total_cost_usd") is not None else None
         text = str(data.get("result") or "")
         if process.returncode != 0 or data.get("is_error") or not text:
             raise ProviderError(f"{provider['name']} 失敗：{(text or stderr or stdout)[-500:]}", cost)
-        return Result(text, cost, False)
+        return Result(text, cost or 0.0, False)
     text = Path(out_file).read_text(encoding="utf-8") if Path(out_file).exists() else stdout
     if process.returncode != 0 or not text.strip():
         raise ProviderError(f"{provider['name']} 失敗：{(stderr or stdout)[-500:]}",

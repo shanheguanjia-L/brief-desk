@@ -178,6 +178,10 @@ def cmd_serve(args):
     token = web.load_token(config.state_dir())
     server = web.make_server(desk, cfg["web"]["port"], token)
     stop = threading.Event()
+    def watch():  # 每分鐘看一次：跑它的行程（含上次留下的 AI）都已結束、卻還停在進行中的任務，標成中斷並通知
+        while not stop.wait(60):
+            desk.recover()
+    threading.Thread(target=watch, daemon=True).start()
     if front:
         threading.Thread(target=telegram.poll_forever, args=(bot, front, stop), daemon=True).start()
         print("Telegram：已啟用（只接你本人的私訊）")
@@ -328,6 +332,8 @@ def _hangup_as_interrupt():
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     for sig in (signal.SIGHUP, signal.SIGTERM):
+        if signal.getsignal(sig) == signal.SIG_IGN:  # 例如用 nohup 開在背景：使用者明講要忽略，就不管
+            continue
         previous[sig] = signal.signal(sig, interrupt)
     return previous
 

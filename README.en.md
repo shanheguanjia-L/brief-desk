@@ -68,8 +68,8 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 - New files created by checks (caches, logs) are cleaned and never merged, but files the AI leaves while implementing are committed: keep a complete `.gitignore` (`doctor` warns when there is none).
 - A task that passes review without changing any file ends as "no change"; there is nothing to merge.
 - The leak scan guards against slips, not against someone determined: deliberately encrypted or rewritten text will get through. PDFs, Office files and archives cannot be scanned reliably, so they are refused outright.
-- "Is this task still running" is decided by a lock file taken as soon as a task is queued and shared with the AI process; the OS releases it only when all of them have exited (even on a crash). Closing the terminal stops the running AI first. Keep the state folder on a local disk.
-- Cancelling a queued task means it ends when its turn comes; nothing is implemented or merged.
+- "Is this task still running" is decided by a lock file taken as soon as a task is queued and shared with the AI process; the OS releases it only when all of them have exited (even on a crash). Closing the terminal stops the running AI first (a server started with `nohup` is left alone). The server checks every minute and marks tasks whose processes are all gone as interrupted. Keep the state folder on a local disk.
+- Cancelling a queued task (even while its branch is being prepared) means no AI is called and nothing is merged; stopping a queued task does nothing and costs nothing.
 - Merges and reverts are refused if they would overwrite untracked files (including ignored `.env` and nested git repos) or local edits hidden with assume-unchanged / skip-worktree.
 
 ## Development

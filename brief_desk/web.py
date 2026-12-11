@@ -136,7 +136,7 @@ async function suggest(){const s=document.getElementById('s').value.trim();const
 async function submit(id){try{await api('/api/submit',{sentence:document.getElementById('s').value,project:id});document.getElementById('s').value='';document.getElementById('pick').innerHTML='';load()}catch(e){err(e)}}
 async function act(a,t){try{await api('/api/act',{action:a,task:t});load()}catch(e){err(e)}}
 function err(e){document.getElementById('err').textContent=e.message}
-const BTN={draft_ready:[['交出去','dispatch'],['用原句','dispatch_original'],['取消','cancel']],ready:[['合併','approve'],['不要','cancel']],
+const BTN={queued:[['取消','cancel']],draft_ready:[['交出去','dispatch'],['用原句','dispatch_original'],['取消','cancel']],ready:[['合併','approve'],['不要','cancel']],
  merged:[['還原','revert']],interrupted:[['接續','resume'],['取消','cancel']],stopped:[['接續','resume'],['取消','cancel']],error:[['接續','resume'],['取消','cancel']],
  failed:[['再給幾次','resume'],['取消','cancel']],stale:[['重新驗收','resume'],['取消','cancel']]};
 const RUN=['drafting','queued','implementing','checking','reviewing'];

@@ -42,6 +42,10 @@ class TaskError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """做到一半發現任務已經被取消：停下來，不再往下做。"""
+
+
 def now():
     return datetime.now().isoformat(timespec="seconds")
 
@@ -106,6 +110,7 @@ class Desk:
         self.run = run
         self.slots = threading.Semaphore(1)  # 一次只跑一件，避免同時燒錢、搶同一個專案
         self._held = {}  # 這個行程拿著的「正在跑」鎖
+        self._held_lock = threading.Lock()
         self.call_lock = threading.Lock()    # 查上限和呼叫 AI 要一起鎖住，不然同時送出會一起超支
 
     # ---- 小工具 -----------------------------------------------------------------------
@@ -120,6 +125,9 @@ class Desk:
 
     def _set(self, task_id, status, note=None, **fields):
         with self.store.edit(task_id) as task:
+            # 鎖住檔案再檢查：已經取消的任務，不准被流程蓋回「實作中」「等你合併」之類的狀態
+            if task["status"] == "cancelled" and (status in ACTIVE or status == "ready"):
+                raise Cancelled()
             task["status"] = status
             task.update(fields)
             if note:
@@ -132,24 +140,32 @@ class Desk:
         folder.mkdir(mode=0o700, exist_ok=True)
         return folder / f"{task_id}.lock"
 
-    def _claim(self, task_id):
+    def _claim(self, task_id, reentrant=True):
         """拿這件任務的「正在跑」鎖。行程結束（包括當機、被砍）時系統會自動放掉這把鎖，
-        所以別的行程只要拿得到鎖，就知道沒有人在跑它；不靠行程編號，也不靠時間文字。"""
-        if task_id in self._held:
-            return False
-        handle = open(self._lock_path(task_id), "a+")
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()
-            raise TaskError("這件正在別的地方跑（另一個 brief-desk 服務或命令列），不能同時跑兩份。")
-        self._held[task_id] = handle
+        所以別的行程只要拿得到鎖，就知道沒有人在跑它；不靠行程編號，也不靠時間文字。
+
+        reentrant：這個服務自己已經拿著時算不算數（交出去→work 要算；人按的合併、還原不算，
+        不然連點兩下會同時做兩次）。"""
+        with self._held_lock:
+            if task_id in self._held:
+                if reentrant:
+                    return False
+                raise TaskError("這件正在處理中，請等它做完。")
+            handle = open(self._lock_path(task_id), "a+")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+                raise TaskError("這件正在別的地方跑：另一個 brief-desk 服務或命令列，或 AI 留下的背景程式"
+                                "（例如開發用伺服器）還拿著它。等它結束再試。")
+            self._held[task_id] = handle
         with self.store.edit(task_id) as task:
             task["runner"] = {"pid": os.getpid(), "host": socket.gethostname()}
         return True
 
     def _release(self, task_id):
-        handle = self._held.pop(task_id, None)
+        with self._held_lock:
+            handle = self._held.pop(task_id, None)
         if handle:
             fcntl.flock(handle, fcntl.LOCK_UN)
             handle.close()
@@ -182,6 +198,8 @@ class Desk:
             return self._call_locked(task_id, role, mode, cwd, prompt, agent_commands)
 
     def _call_locked(self, task_id, role, mode, cwd, prompt, agent_commands):
+        if self._stop_flag(task_id).exists():  # 還沒開始呼叫就被要求停：不呼叫，也不記帳
+            raise providers.Stopped()
         left = self.ledger.require(task_id)
         provider = self.provider(role)
         budget_arg = left if provider["kind"] == "claude" else None
@@ -330,8 +348,15 @@ class Desk:
                 task = self.store.load(task_id)
                 if task["status"] != "queued":  # 排隊時被取消，或已經被別的呼叫做完
                     return task
+                if self._stop_flag(task_id).exists():  # 排隊時按了停止：不開分支、不呼叫 AI
+                    self._stop_flag(task_id).unlink(missing_ok=True)
+                    return self._set(task_id, "stopped", "排隊時被停止；什麼都還沒做。")
                 try:
                     return self._work(task_id, review_only)
+                except Cancelled:
+                    with self.store.edit(task_id) as t:
+                        self._log(t, "做到一半發現已被取消，停下來；工作分支保留。")
+                    return self.store.load(task_id)
                 except budget.BudgetExceeded as exc:
                     return self._halt_budget(task_id, str(exc))
                 except providers.Stopped:
@@ -479,7 +504,8 @@ class Desk:
 
     # ---- 人按的按鈕 ----------------------------------------------------------------------
     def approve(self, task_id, auto=False):
-        mine = self._claim(task_id)  # 合併中也算「正在跑」：別的行程不能同時接續或再合併
+        # 合併中也算「正在跑」：別的行程不能同時接續或再合併；人按的連點兩下也只做一次
+        mine = self._claim(task_id, reentrant=auto)
         try:
             return self._approve(task_id, auto)
         finally:
@@ -517,7 +543,7 @@ class Desk:
         return task
 
     def revert(self, task_id):
-        mine = self._claim(task_id)  # 同時按兩次還原，只有一次會做
+        mine = self._claim(task_id, reentrant=False)  # 同時按兩次還原，只有一次會做
         try:
             return self._revert(task_id)
         finally:
@@ -563,9 +589,11 @@ class Desk:
 
         回傳下一步：work（繼續做）、review（只重新驗收）、draft（回到確認整理結果）、
         merged／ready（合併到一半中斷，已查清楚結果）。"""
-        if task_id in self._held:
-            raise TaskError("這件正在跑或排隊中，不能再接續一次。")
-        self._claim(task_id)  # 拿得到鎖＝沒有任何行程（包括 AI 本身）在跑它；拿不到會直接報錯
+        # 拿得到鎖＝沒有任何行程（包括 AI 本身）在跑它；拿不到（或這個服務自己正拿著）會直接報錯
+        try:
+            self._claim(task_id, reentrant=False)
+        except TaskError:
+            raise TaskError("這件正在跑或排隊中，不能再接續一次。") from None
         try:
             next_step = self._resume(task_id)
         except BaseException:

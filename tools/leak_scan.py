@@ -165,42 +165,49 @@ _TOKEN = re.compile(r"[0-9a-z]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
-def _token_run_hit(tokens, wanted, longest):
+def _token_run_hits(tokens, wanted, longest):
+    """tokens：[(詞, 行號)]。回傳「連續幾個完整的詞接起來剛好是清單裡的字」的起點行號。"""
+    found = set()
     for i in range(len(tokens)):
         joined = ""
-        for token in tokens[i:]:
+        for token, _ in tokens[i:]:
             joined += token
             if len(joined) > longest:
                 break
             if joined in wanted:
-                return True
-    return False
+                found.add(tokens[i][1])
+                break
+    return found
+
+
+def _clean(text):
+    text = urllib.parse.unquote(html.unescape(text))  # %20、&#32; 這類寫法先還原
+    return unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", _TAG.sub(" ", text)))
 
 
 def loose_hits(text, patterns):
-    """回傳命中的行號（一次看相鄰兩行，抓被拆成兩行的字）。"""
+    """回傳命中的行號。"""
     cjk, ascii_words, longest = patterns
     lines = text.splitlines() or [text]
     hits = set()
-    for number, line in enumerate(lines, 1):
-        window = line + "\n" + (lines[number] if number < len(lines) else "")
-        clean = unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", _TAG.sub(" ", html.unescape(window))))
-        if cjk:
-            flat = squeeze(clean)
+    if cjk:  # 中文：一次看相鄰兩行
+        for number, line in enumerate(lines, 1):
+            flat = squeeze(_clean(line + "\n" + (lines[number] if number < len(lines) else "")))
             for public in PUBLIC_NAMES:
                 flat = flat.replace(public, "")
             if any(w in flat or w in flat[::-1] for w in cjk):
                 hits.add(number)
-                continue
-        if ascii_words:
-            text_for_tokens = _CAMEL.sub(" ", clean).casefold()
+    if ascii_words:  # 英文：整個檔的詞按順序排好，拆成幾行都抓得到
+        tokens = []
+        for number, line in enumerate(lines, 1):
+            low = _CAMEL.sub(" ", _clean(line)).casefold()
             for public in PUBLIC_RAW:  # 倉庫本來就公開的名字整段拿掉
-                text_for_tokens = text_for_tokens.replace(public, " ")
-            tokens = _TOKEN.findall(text_for_tokens)
-            rot = [codecs.encode(t, "rot13") for t in tokens]
-            backward = [t[::-1] for t in reversed(tokens)]
-            if any(_token_run_hit(ts, ascii_words, longest) for ts in (tokens, rot, backward)):
-                hits.add(number)
+                low = low.replace(public, " ")
+            tokens.extend((t, number) for t in _TOKEN.findall(low))
+        rot = [(codecs.encode(t, "rot13"), n) for t, n in tokens]
+        backward = [(t[::-1], n) for t, n in reversed(tokens)]
+        for seq in (tokens, rot, backward):
+            hits |= _token_run_hits(seq, ascii_words, longest)
     return hits
 
 
