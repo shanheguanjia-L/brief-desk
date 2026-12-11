@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brief-desk"
+version = "0.1.0"
+description = "講一句話交給 AI 做，另一家 AI 驗收，你按了才合併；讀寫你的 Obsidian 筆記庫，越用越懂你。"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+brief-desk = "brief_desk.cli:main"
+
+[tool.setuptools]
+packages = ["brief_desk"]
+
+[tool.setuptools.package-data]
+brief_desk = ["examples/**/*", "examples/**/.*"]

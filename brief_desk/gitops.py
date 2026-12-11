@@ -1,0 +1,97 @@
+"""git 操作：開獨立工作分支、看改了什麼、合併（先打備份標記）、還原。"""
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+
+
+class GitError(Exception):
+    pass
+
+
+def git(cwd, *args, check=True):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    if check and done.returncode != 0:
+        raise GitError(f"git {' '.join(args[:2])} 失敗：{(done.stderr or done.stdout).strip()[-400:]}")
+    return done.stdout.strip()
+
+
+def is_repo(path):
+    return Path(path).is_dir() and git(path, "rev-parse", "--is-inside-work-tree", check=False) == "true"
+
+
+def _identity_args(cwd):
+    """使用者沒設 git 身分時，用 brief-desk 當提交者（只影響工作分支上的提交）。"""
+    if git(cwd, "config", "user.email", check=False):
+        return []
+    return ["-c", "user.name=brief-desk", "-c", "user.email=brief-desk@localhost"]
+
+
+def create_worktree(repo, branch, root, base):
+    Path(root).mkdir(parents=True, exist_ok=True)
+    path = str(Path(root) / branch.replace("/", "-"))
+    if Path(path).exists():
+        return path  # 重啟後接著用同一個工作分支
+    git(repo, "worktree", "add", "-b", branch, path, base)
+    return path
+
+
+def commit_all(cwd, message):
+    git(cwd, "add", "-A")
+    if not git(cwd, "status", "--porcelain"):
+        return False
+    git(cwd, *_identity_args(cwd), "commit", "-q", "-m", message)
+    return True
+
+
+def head(cwd):
+    return git(cwd, "rev-parse", "HEAD")
+
+
+def diff(repo, base, branch, limit=60000):
+    text = git(repo, "diff", f"{base}...{branch}", "--stat", "--patch")
+    return text if len(text) <= limit else text[:limit] + "\n…（差異太長，後面截掉）"
+
+
+def fingerprint(cwd):
+    """工作分支現在的樣子：提交加上還沒提交的改動。驗收後只要變了，證據就失效。"""
+    status = git(cwd, "status", "--porcelain", "--untracked-files=all")
+    pending = git(cwd, "diff", "HEAD")
+    return head(cwd) + ":" + hashlib.sha256((status + "\n" + pending).encode()).hexdigest()[:16]
+
+
+def merge(repo, branch, base_branch, tag, message):
+    """把工作分支合併進主分支。先打備份標記；有衝突就放棄，主分支保持原樣。"""
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise GitError("主專案有還沒提交的改動，先處理好再合併（brief-desk 不會蓋掉你的東西）。")
+    current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    if current != base_branch:
+        raise GitError(f"主專案現在在 {current} 分支，不是 {base_branch}。切回 {base_branch} 再合併。")
+    git(repo, "tag", tag, "HEAD")
+    done = subprocess.run(["git", *_identity_args(repo), "merge", "--no-ff", "-m", message, branch],
+                          cwd=repo, capture_output=True, text=True)
+    if done.returncode != 0:
+        git(repo, "merge", "--abort", check=False)
+        git(repo, "tag", "-d", tag, check=False)
+        raise GitError(f"合併有衝突，已放棄，主分支沒有變：{done.stdout.strip()[-300:]}")
+    return head(repo)
+
+
+def revert(repo, base_branch, tag, merge_commit):
+    """還原一次合併。主分支還停在那次合併上，就直接回到備份標記；
+    之後又有新提交，就加一個反向提交，不動別人的東西。"""
+    if git(repo, "rev-parse", "--abbrev-ref", "HEAD") != base_branch:
+        raise GitError(f"先切回 {base_branch} 再還原。")
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise GitError("主專案有還沒提交的改動，先處理好再還原。")
+    if head(repo) == merge_commit:
+        git(repo, "reset", "-q", "--hard", tag)
+        return "reset"
+    git(repo, *_identity_args(repo), "revert", "--no-edit", "-m", "1", merge_commit)
+    return "revert"
+
+
+def remove_worktree(repo, path):
+    git(repo, "worktree", "remove", "--force", path, check=False)
