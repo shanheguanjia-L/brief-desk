@@ -38,6 +38,11 @@ class Ledger:
     def spent_task(self, task_id):
         return sum(r["usd"] for r in self._rows() if r["task"] == task_id)
 
+    def task_cost(self, task_id):
+        """(這件花了多少, 有沒有含估算值)。畫面、通知、筆記庫都以帳本為準。"""
+        rows = [r for r in self._rows() if r["task"] == task_id]
+        return round(sum(r["usd"] for r in rows), 6), any(r.get("estimated") for r in rows)
+
     def remaining(self, task_id):
         """這件任務現在還能花多少（任務上限和每日上限取小的）。"""
         return min(self.limits["per_task_usd"] - self.spent_task(task_id),

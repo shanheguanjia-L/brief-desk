@@ -57,3 +57,34 @@ class Round7Tests(Env):
         row = [r for r in desk.summary() if r["id"] == task_id][0]
         self.assertEqual(row["cost_usd"], desk.ledger.spent_task(task_id))
         self.assertGreater(row["cost_usd"], 0)
+
+
+class Round8Tests(Env):
+    def test_cost_flag_notification_and_vault_follow_the_ledger(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        desk.work(task["id"])  # codex 驗收的花費是估算值
+        with desk.store.edit(task["id"]) as t:
+            t["cost_usd"], t["cost_estimated"] = 0, False  # 模擬任務檔沒記到
+        usd, estimated = desk.ledger.task_cost(task["id"])
+        row = [r for r in desk.summary() if r["id"] == task["id"]][0]
+        self.assertEqual((row["cost_usd"], row["cost_estimated"]), (usd, True))
+        desk.approve(task["id"])
+        log = (self.root / "vault" / "brief-desk" / "產品紀錄.md").read_text()
+        self.assertIn(f"{usd:.2f}", log.splitlines()[-1])
+
+    def test_cancelled_task_hitting_budget_is_silent(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        desk.cancel(task["id"])
+        before = len(self.notes)
+        lines = len((self.root / "vault" / "brief-desk" / "產品紀錄.md").read_text().splitlines())
+        desk._halt_budget(task["id"], "到上限了")
+        self.assertEqual(desk.store.load(task["id"])["status"], "cancelled")
+        self.assertEqual(len(self.notes), before)
+        self.assertEqual(len((self.root / "vault" / "brief-desk" / "產品紀錄.md").read_text().splitlines()), lines)
+        desk._release(task["id"])

@@ -394,6 +394,10 @@ class Desk:
 
     def _halt_budget(self, task_id, message):
         task = self._set(task_id, "budget_stopped", message)
+        if task["status"] == "cancelled":  # 已取消：不發通知、不寫筆記庫
+            with self.store.edit(task_id) as t:
+                self._log(t, f"取消後碰到花費上限（不影響，任務維持已取消）：{message}")
+            return self.store.load(task_id)
         self.notify(f"任務 {task_id}：{message}", task_id, [("取消", "cancel")])
         self._record(task_id)
         return task
@@ -517,8 +521,9 @@ class Desk:
         if project["auto_merge"] and not project["sensitive"]:
             return self.approve(task_id, auto=True)
         extra = "這是標了「碰錢／正式資料」的專案，請一定要自己看過改動。\n" if project["sensitive"] else ""
-        self.notify(f"任務 {task_id} 驗收通過，試了 {len(task['attempts'])} 次、花了約 {task['cost_usd']:.2f} 美元"
-                    f"{'（含估算）' if task['cost_estimated'] else ''}。\n{no_checks}{extra}{DISCLAIMER}",
+        usd, estimated = self.ledger.task_cost(task_id)
+        self.notify(f"任務 {task_id} 驗收通過，試了 {len(task['attempts'])} 次、花了約 {usd:.2f} 美元"
+                    f"{'（含估算）' if estimated else ''}。\n{no_checks}{extra}{DISCLAIMER}",
                     task_id, [("合併", "approve"), ("不要", "cancel")])
         return task
 
@@ -664,8 +669,10 @@ class Desk:
         return task["status"]
 
     def _record(self, task_id):
+        task = self.store.load(task_id)
+        task["cost_usd"], task["cost_estimated"] = self.ledger.task_cost(task_id)  # 以帳本為準
         try:
-            vault.record(self.cfg["vault"], self.store.load(task_id))
+            vault.record(self.cfg["vault"], task)
         except (OSError, vault.VaultError) as exc:
             with self.store.edit(task_id) as task:
                 self._log(task, f"寫回筆記庫失敗：{exc}")
@@ -676,8 +683,8 @@ class Desk:
         for task in self.store.all()[:limit]:
             rows.append({k: task.get(k) for k in ("id", "created", "project", "sentence", "status", "cost_usd",
                                                   "cost_estimated", "brief", "notes_used", "notes_skipped")}
-                        | {"cost_usd": self.ledger.spent_task(task["id"]),  # 以帳本為準，被強制關掉時也一致
-                           "status_text": STATUS_TEXT[task["status"]], "attempts": len(task["attempts"]),
+                        | dict(zip(("cost_usd", "cost_estimated"), self.ledger.task_cost(task["id"])))  # 以帳本為準
+                        | {"status_text": STATUS_TEXT[task["status"]], "attempts": len(task["attempts"]),
                            "events": task.get("events", [])[-8:]})
         return rows
 
