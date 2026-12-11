@@ -67,7 +67,9 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 - Tasks interrupted by a restart or Ctrl-C wait for `brief-desk resume <id>`; nothing is re-run on its own.
 - New files created by checks (caches, logs) are cleaned and never merged, but files the AI leaves while implementing are committed: keep a complete `.gitignore` (`doctor` warns when there is none).
 - A task that passes review without changing any file ends as "no change"; there is nothing to merge.
-- The leak scan guards against slips, not against someone determined: deliberately encrypted or rewritten text will get through. Words shorter than 5 characters are matched only as written.
+- The leak scan guards against slips, not against someone determined: deliberately encrypted or rewritten text will get through. PDFs, Office files and archives cannot be scanned reliably, so they are refused outright.
+- "Is this task still running" is decided by a lock file that the OS releases when the process exits (even on a crash), so one task never runs in two places. Keep the state folder on a local disk.
+- Merges are refused if they would overwrite untracked files (including ignored `.env` and nested git repos) or local edits hidden with assume-unchanged / skip-worktree.
 
 ## Development
 

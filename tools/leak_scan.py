@@ -20,10 +20,12 @@ URL 編碼還原、\\u 跳脫還原、HTML 實體還原、全形轉半形、去�
 這是「防手滑」，不是防有心人：刻意加密或改寫的內容一定掃不到。
 """
 
+import bz2
 import codecs
 import gzip
 import html
 import io
+import lzma
 import os
 from pathlib import Path
 import re
@@ -32,6 +34,7 @@ import sys
 import unicodedata
 import urllib.parse
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -77,8 +80,6 @@ def variants(text):
     yield _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
     yield html.unescape(text)
     yield unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", text))
-    yield re.sub(r"\s+", "", text)
-    yield codecs.encode(text, "rot13")
 
 
 def unpacked(data, depth=0):
@@ -96,32 +97,94 @@ def unpacked(data, depth=0):
                     yield from unpacked(inner, depth + 1)
         except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
             return
-    elif data[:2] == b"\x1f\x8b":
+    elif data[:2] == b"\x1f\x8b" or data[:3] == b"BZh" or data[:6] == b"\xfd7zXZ\x00":
+        opener = gzip.GzipFile if data[:2] == b"\x1f\x8b" else bz2.BZ2File if data[:3] == b"BZh" else lzma.LZMAFile
         try:
-            inner = gzip.GzipFile(fileobj=io.BytesIO(data)).read(20_000_000)
-        except (OSError, EOFError):
+            inner = opener(io.BytesIO(data)).read(20_000_000)
+        except (OSError, EOFError, lzma.LZMAError):
             return
-        yield "（gzip 內容）", inner
+        yield "（壓縮內容）", inner
         yield from unpacked(inner, depth + 1)
+    elif data[:5] == b"%PDF-":  # PDF 的文字多半壓在 FlateDecode 串流裡
+        for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
+            try:
+                yield "（PDF 串流）", zlib.decompressobj().decompress(match.group(1), 20_000_000)
+            except zlib.error:
+                continue
+
+
+# 這些檔掃不到可靠的內容（PDF 的字常用字型編碼、Office 舊格式是二進位），作品倉庫裡一律不准放
+BLOCKED_TYPES = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".rtf", ".odt", ".ods",
+                 ".odp", ".pages", ".numbers", ".key", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2",
+                 ".xz", ".msg", ".eml")
+
+
+def blocked_type(name):
+    return name.casefold().endswith(BLOCKED_TYPES)
+
+
+def load_public_names():
+    """倉庫本來就公開的名字（例如作者帳號），拆字比對時先拿掉，避免跟清單裡的字巧合撞到。
+    放在 tools/leak_public.txt，一行一個；改這個檔要經過審查。"""
+    path = ROOT / "tools" / "leak_public.txt"
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [squeeze(x) for x in lines if x.strip() and not x.startswith("#") and len(squeeze(x)) >= 5]
 
 
 PUBLIC_NAMES = []
+_TAG = re.compile(r"<[^>]{0,200}>")
+
+
+def _has_cjk(text):
+    return any("\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff" for ch in text)
+
+
+def loose_patterns(words):
+    """寬鬆比對要用的樣式。
+    中文字（3 字以上）：拿掉空白、標點、標籤後比，正寫和倒寫。中文不靠空白分詞，不太會巧合撞到。
+    英文字（5 個字母以上）：只比「每個字母之間都有分隔」（H-e-l-l-o、H e l l o）、整行倒寫、ROT13；
+    不把整行黏起來比，因為兩個普通英文字黏在一起很容易剛好拼出清單裡的字。"""
+    cjk, spaced, plain = [], [], []
+    for word in words:
+        flat = squeeze(word)
+        if _has_cjk(word):
+            if len(flat) >= 3:
+                cjk.append(flat)
+        elif len(flat) >= 5:
+            spaced.append(re.compile(r"[\W_]+".join(re.escape(ch) for ch in flat), re.I))
+            plain.append(flat)
+    return cjk, spaced, plain
+
+
+def loose_hits(text, patterns):
+    """回傳命中的行號（一次看相鄰兩行，抓被拆成兩行的字）。"""
+    cjk, spaced, plain = patterns
+    lines = text.splitlines() or [text]
+    hits = set()
+    for number, line in enumerate(lines, 1):
+        window = line + (lines[number] if number < len(lines) else "")
+        clean = unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", _TAG.sub("", html.unescape(window))))
+        flat = squeeze(clean)
+        for public in PUBLIC_NAMES:
+            flat = flat.replace(public, "")
+        low = clean.casefold()
+        if any(w in flat or w in flat[::-1] for w in cjk) \
+                or any(p.search(clean) for p in spaced) \
+                or any(w in low[::-1] or w in codecs.encode(low, "rot13") for w in plain):
+            hits.add(number)
+    return hits
 
 
 def check_blob(label, data, words, problems, secrets=True):
     for inner_name, inner in unpacked(data):
         check_blob(f"{label} 裡的壓縮內容", inner_name.encode() + b"\n" + inner, words, problems, secrets)
-    squeezed_words = [(w, squeeze(w)) for w in words]
-    squeezed_words = [(w, s) for w, s in squeezed_words if len(s) >= 5]  # 太短的字拆開比對會巧合撞到
+    patterns = loose_patterns(words)
     seen = set()
     for decoded in decodings(data):
-        flat = squeeze(re.sub(r"<[^>]{0,200}>", "", html.unescape(decoded)))  # 也拿掉 XML／HTML 標籤（Office 檔會把字拆在標籤之間）
-        for public in PUBLIC_NAMES:  # 倉庫自己公開的提交身分，不算外流
-            flat = flat.replace(public, "")
-        for candidate in (flat, flat[::-1], codecs.encode(flat, "rot13")):
-            if any(s in candidate for _, s in squeezed_words):
-                problems.add(f"{label}：敏感字（藏在拆字、反寫或改寫裡）")
-                break
+        for number in loose_hits(decoded, patterns):
+            problems.add(f"{label}:{number}：敏感字（藏在拆字、反寫或改寫裡）")
         for text in variants(decoded):
             if text in seen:
                 continue
@@ -142,7 +205,7 @@ def main(argv):
         print("警告：沒讀到敏感字清單，這次只掃金鑰。", file=sys.stderr)
     problems = set()
     identity = git("config", "user.email").decode().strip() + " " + git("config", "user.name").decode().strip()
-    PUBLIC_NAMES.extend(squeeze(p) for p in identity.replace("@", " ").split() if len(squeeze(p)) >= 5)
+    PUBLIC_NAMES.extend(load_public_names())
     check_blob("git 身分", identity.encode(), words, problems, secrets=False)
 
     if "--message" in argv:
@@ -153,6 +216,8 @@ def main(argv):
             meta = git("show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit)
             check_blob(f"提交 {commit[:8]} 的作者或訊息", meta, words, problems)
             files = git("show", "--name-only", "--format=", commit).decode().split("\n")
+            if any(blocked_type(f) for f in files):
+                problems.add(f"提交 {commit[:8]}：含有掃不到內容的檔案類型（PDF、Office、壓縮檔），作品倉庫不准放")
             check_blob(f"提交 {commit[:8]} 的檔名", "\n".join(files).encode(), words, problems)
         # 每個版本的每個檔都掃（包括後來被刪掉的、二進位檔、壓縮檔）
         for number, line in enumerate(git("rev-list", "--objects", "--all").decode().split("\n"), 1):
@@ -173,6 +238,8 @@ def main(argv):
             items = ((n.decode(), (ROOT / n.decode()).read_bytes()) for n in names if (ROOT / n.decode()).is_file())
         for number, (name, data) in enumerate(items, 1):
             safe = name if not scan.find_words(name, words) else f"第 {number} 個檔案（檔名本身含敏感字）"
+            if blocked_type(name):
+                problems.add(f"{safe}：這類檔（PDF、Office、壓縮檔）掃不到可靠的內容，作品倉庫不准放")
             check_blob(f"{safe}（檔名）", name.encode(), words, problems, secrets=False)
             check_blob(safe, data, words, problems)
 

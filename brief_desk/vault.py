@@ -91,27 +91,27 @@ def load_ignore(root):
     return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
+def _match_prefix(pattern, parts):
+    """pattern（一段一段）能不能對上 parts 的開頭；對上開頭就表示 parts 在那個資料夾裡。** 代表任意幾層。"""
+    if not pattern:
+        return True
+    if pattern[0] == "**":
+        return any(_match_prefix(pattern[1:], parts[i:]) for i in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatchcase(parts[0], pattern[0]) and _match_prefix(pattern[1:], parts[1:])
+
+
 def ignored(rel, patterns):
-    """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`**/私人`、`*.secret.md` 都可以。
-    不分大小寫（Mac 預設不分，寧可多擋）。"""
-    rel = rel.replace("\\", "/").casefold()
-    parts = rel.split("/")
+    """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`**/私人`、`brief-desk/**/私人`、
+    `*.secret.md` 都可以。不分大小寫（Mac 預設不分，寧可多擋）。"""
+    parts = rel.replace("\\", "/").casefold().split("/")
     for raw in patterns:
         pattern = raw.strip().rstrip("/").casefold()
-        anywhere = False
-        while pattern.startswith("**/"):  # 「任何一層底下」
-            pattern, anywhere = pattern[3:], True
-        pattern = pattern.lstrip("/")
-        if not pattern:
+        if not pattern.strip("/"):
             continue
-        if "/" in pattern:
-            starts = range(len(parts)) if anywhere else [0]
-            for i in starts:
-                tail = "/".join(parts[i:])
-                if tail == pattern or tail.startswith(pattern + "/") or fnmatch.fnmatch(tail, pattern) \
-                        or fnmatch.fnmatch(tail, pattern + "/*"):
-                    return True
-        elif any(fnmatch.fnmatch(part, pattern) for part in parts):
+        if "/" not in pattern.lstrip("/") and not pattern.startswith("/"):
+            if any(fnmatch.fnmatchcase(part, pattern) for part in parts):  # 只有名字：任何一層都算
+                return True
+        elif _match_prefix([p for p in pattern.lstrip("/").split("/") if p], parts):
             return True
     return False
 

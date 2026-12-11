@@ -105,6 +105,7 @@ class Desk:
         self.notify = notify or (lambda text, task=None, buttons=None: None)
         self.run = run
         self.slots = threading.Semaphore(1)  # 一次只跑一件，避免同時燒錢、搶同一個專案
+        self._held = {}  # 這個行程拿著的「正在跑」鎖
         self.call_lock = threading.Lock()    # 查上限和呼叫 AI 要一起鎖住，不然同時送出會一起超支
 
     # ---- 小工具 -----------------------------------------------------------------------
@@ -125,28 +126,49 @@ class Desk:
                 self._log(task, note)
         return task
 
+    def _lock_path(self, task_id):
+        self.store.path(task_id)  # 先驗證編號
+        folder = self.state / "running"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return folder / f"{task_id}.lock"
+
     def _claim(self, task_id):
-        """記下現在是哪個行程在跑這件，重啟檢查時才分得出它是真的中斷還是別的行程正在跑。
-
-        除了行程編號也記啟動時間：編號會被重複使用（例如容器重啟後服務又拿到同一個編號）。"""
-        with self.store.edit(task_id) as task:
-            task["runner"] = {"pid": os.getpid(), "host": socket.gethostname(), "started": RUNNER_STARTED}
-
-    @staticmethod
-    def _alive(task):
-        runner = task.get("runner") or {}
-        if runner.get("host") != socket.gethostname() or not runner.get("pid"):
+        """拿這件任務的「正在跑」鎖。行程結束（包括當機、被砍）時系統會自動放掉這把鎖，
+        所以別的行程只要拿得到鎖，就知道沒有人在跑它；不靠行程編號，也不靠時間文字。"""
+        if task_id in self._held:
             return False
+        handle = open(self._lock_path(task_id), "a+")
         try:
-            os.kill(runner["pid"], 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            pass
-        started = runner.get("started")
-        if started is not None and started != process_started(runner["pid"]):
-            return False  # 同一個編號，但已經是另一個行程
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise TaskError("這件正在別的地方跑（另一個 brief-desk 服務或命令列），不能同時跑兩份。")
+        self._held[task_id] = handle
+        with self.store.edit(task_id) as task:
+            task["runner"] = {"pid": os.getpid(), "host": socket.gethostname()}
         return True
+
+    def _release(self, task_id):
+        handle = self._held.pop(task_id, None)
+        if handle:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            handle.close()
+
+    def _alive(self, task):
+        """有沒有行程正拿著這件的鎖（包括這個行程自己的另一個執行緒）。"""
+        if task["id"] in self._held:
+            return True
+        try:
+            handle = open(self._lock_path(task["id"]), "a+")
+        except OSError:
+            return False
+        with handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
 
     def _stop_flag(self, task_id):
         return self.state / "stop" / task_id
@@ -218,6 +240,12 @@ class Desk:
     def draft(self, task_id):
         """讀筆記庫，把一句話整理成清楚的任務。只整理，不動手。"""
         self._claim(task_id)
+        try:
+            return self._draft(task_id)
+        finally:
+            self._release(task_id)
+
+    def _draft(self, task_id):
         task = self.store.load(task_id)
         project = self.project(task["project"])
         try:
@@ -281,8 +309,8 @@ class Desk:
     def work(self, task_id, review_only=False):
         """跑完整流程直到「等你合併」或停下。會阻塞，呼叫的人自己決定要不要開執行緒。"""
         with self.slots:
+            self._claim(task_id)
             try:
-                self._claim(task_id)
                 return self._work(task_id, review_only)
             except budget.BudgetExceeded as exc:
                 return self._halt_budget(task_id, str(exc))
@@ -296,6 +324,8 @@ class Desk:
                 task = self._set(task_id, "error", f"出錯：{exc}")
                 self.notify(f"任務 {task_id} 出錯：{exc}", task_id, [("接續", "resume"), ("取消", "cancel")])
                 return task
+            finally:
+                self._release(task_id)
 
     def _halt_budget(self, task_id, message):
         task = self._set(task_id, "budget_stopped", message)
@@ -429,6 +459,14 @@ class Desk:
 
     # ---- 人按的按鈕 ----------------------------------------------------------------------
     def approve(self, task_id, auto=False):
+        mine = self._claim(task_id)  # 合併中也算「正在跑」：別的行程不能同時接續或再合併
+        try:
+            return self._approve(task_id, auto)
+        finally:
+            if mine:
+                self._release(task_id)
+
+    def _approve(self, task_id, auto):
         with self.store.edit(task_id) as task:  # 鎖住再換狀態：同時按兩次合併，只有一次會成功
             if task["status"] != "ready":
                 raise TaskError(f"這件現在是「{STATUS_TEXT[task['status']]}」，不能合併。")
@@ -554,18 +592,6 @@ class Desk:
     def spent(self):
         return {"today": round(self.ledger.spent_today(), 2), "per_day": self.cfg["budget"]["per_day_usd"],
                 "per_task": self.cfg["budget"]["per_task_usd"]}
-
-
-def process_started(pid):
-    """行程的啟動時間（文字），拿不到就回 None。macOS 和 Linux 的 ps 都支援 lstart。"""
-    try:
-        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return done.stdout.strip() or None
-
-
-RUNNER_STARTED = process_started(os.getpid())
 
 
 @contextmanager

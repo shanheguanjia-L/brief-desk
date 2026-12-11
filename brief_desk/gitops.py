@@ -74,7 +74,12 @@ def overwritten_untracked(repo, commit):
     也擋「改動的路徑占掉一個資料夾」（例如新增叫 data 的檔，會刪掉 data/ 底下沒追蹤的檔）。"""
     base = git(repo, "merge-base", "HEAD", commit)
     changed = [p for p in git(repo, "diff", "--name-only", "-z", "--no-renames", base, commit).split("\0") if p]
-    untracked = [p for p in git(repo, "ls-files", "--others", "-z").split("\0") if p]
+    # 巢狀的 git 倉庫會被列成結尾帶 / 的資料夾：去掉 / 當成資料夾處理
+    untracked = [p.rstrip("/") for p in git(repo, "ls-files", "--others", "-z").split("\0") if p]
+    # 用 assume-unchanged／skip-worktree 藏起來的本機改動：git 合併時可能把它改回原版
+    for line in git(repo, "ls-files", "-v", "-z").split("\0"):
+        if line[:2] in ("h ", "S ", "s ") or (line[:1].islower() and line[1:2] == " "):
+            untracked.append(line[2:])
     by_key = {}
     for path in untracked:
         by_key.setdefault(path.casefold(), path)
@@ -107,7 +112,7 @@ def merge(repo, commit, base_branch, tag, message):
         raise GitError("這個提交已經在主分支上了，沒有新的改動可以合併。")
     clash = overwritten_untracked(repo, commit)
     if clash:
-        raise GitError("合併會蓋掉主專案裡沒被 git 追蹤的檔案（可能是你的設定或密碼檔），已拒絕：" + "、".join(clash[:10]))
+        raise GitError("合併會蓋掉主專案裡沒被 git 追蹤的檔案、或你用 assume-unchanged／skip-worktree 藏起來的本機改動（可能是你的設定或密碼檔），已拒絕：" + "、".join(clash[:10]))
     git(repo, "tag", tag, "HEAD")
     done = subprocess.run(["git", *_identity_args(repo), "merge", "--no-ff", "-m", message, commit],
                           cwd=repo, capture_output=True, text=True)
@@ -134,7 +139,12 @@ def revert(repo, base_branch, tag, merge_commit):
     if head(repo) == merge_commit:
         git(repo, "reset", "-q", "--hard", tag)
         return "reset"
-    git(repo, *_identity_args(repo), "revert", "--no-edit", "-m", "1", merge_commit)
+    done = subprocess.run(["git", *_identity_args(repo), "revert", "--no-edit", "-m", "1", merge_commit],
+                          cwd=repo, capture_output=True, text=True)
+    if done.returncode != 0:
+        git(repo, "revert", "--abort", check=False)
+        raise GitError("沒辦法自動還原：之後的提交改到同一個地方，或這些改動已經被拿掉了。"
+                       "主分支沒有變，請自己用 git 處理。")
     return "revert"
 
 

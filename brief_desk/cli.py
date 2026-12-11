@@ -214,7 +214,12 @@ def cmd_submit(args):
         return 1
     print(f"\n任務 {task['id']}")
     if not args.yes:
-        answer = input("\n交出去嗎？[y=交出去／o=用原句／其他=取消] ").strip().lower()
+        try:
+            answer = input("\n交出去嗎？[y=交出去／o=用原句／其他=取消] ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print(f"\n先不交出去，整理結果留著。之後要交：brief-desk dispatch {task['id']}；"
+                  f"不要了：brief-desk cancel {task['id']}")
+            return 130
         if answer not in ("y", "o"):
             desk.cancel(task["id"])
             print("已取消。")
