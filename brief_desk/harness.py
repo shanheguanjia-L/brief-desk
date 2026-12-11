@@ -105,6 +105,7 @@ class Desk:
         self.notify = notify or (lambda text, task=None, buttons=None: None)
         self.run = run
         self.slots = threading.Semaphore(1)  # 一次只跑一件，避免同時燒錢、搶同一個專案
+        self.call_lock = threading.Lock()    # 查上限和呼叫 AI 要一起鎖住，不然同時送出會一起超支
 
     # ---- 小工具 -----------------------------------------------------------------------
     def project(self, pid):
@@ -149,7 +150,11 @@ class Desk:
         return lambda: self._stop_flag(task_id).exists()
 
     def _call(self, task_id, role, mode, cwd, prompt, agent_commands=()):
-        """一次 AI 呼叫：先查花費上限，呼叫後記帳。"""
+        """一次 AI 呼叫：先查花費上限，呼叫後記帳。同一個服務裡一次只呼叫一個，避免同時送出一起超支。"""
+        with self.call_lock:
+            return self._call_locked(task_id, role, mode, cwd, prompt, agent_commands)
+
+    def _call_locked(self, task_id, role, mode, cwd, prompt, agent_commands):
         left = self.ledger.require(task_id)
         provider = self.provider(role)
         budget_arg = left if provider["kind"] == "claude" else None
@@ -172,7 +177,7 @@ class Desk:
     def _charge(self, task_id, provider, usd, estimated):
         self.ledger.charge(task_id, provider["name"], usd, estimated)
         with self.store.edit(task_id) as task:
-            task["cost_usd"] = round(task.get("cost_usd", 0) + usd, 4)
+            task["cost_usd"] = round(task.get("cost_usd", 0) + usd, 6)
             task["cost_estimated"] = task.get("cost_estimated", False) or estimated
 
     # ---- 建立與整理 ---------------------------------------------------------------------
@@ -309,8 +314,9 @@ class Desk:
         return self.store.load(task_id), project
 
     def _work(self, task_id, review_only):
+        self.ledger.require(task_id)  # 沒額度就不開工作分支
         task, project = self._prepare(task_id)
-        feedback = None
+        feedback = self.store.load(task_id).get("last_feedback")
         while True:
             task = self.store.load(task_id)
             if not review_only:
@@ -350,6 +356,8 @@ class Desk:
             if passed:
                 return self._ready(task_id, project, checks)
             feedback = self._feedback(checks, verdict)
+            with self.store.edit(task_id) as t:  # 存起來：之後按「再給幾次」也帶得到上次沒過的原因
+                t["last_feedback"] = feedback
 
     def _agent_commands(self, project):
         # 只放行設定裡寫的完整指令，不加萬用字元。
@@ -468,6 +476,9 @@ class Desk:
         self._stop_flag(task_id).unlink(missing_ok=True)  # 舊的停止要求不能影響這次
         with self.store.edit(task_id) as task:
             status = task["status"]
+            if status in ACTIVE and not self._alive(task):  # 跑它的行程已經不在（當機、被關掉）
+                task["interrupted_from"] = status
+                status = task["status"] = "interrupted"
             if status not in ("interrupted", "stopped", "error", "failed", "stale"):
                 raise TaskError(f"這件是「{STATUS_TEXT[status]}」，不能接續。")
             came_from = task.pop("interrupted_from", None) if status == "interrupted" else None

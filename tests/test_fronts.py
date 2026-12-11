@@ -110,3 +110,13 @@ class WebTests(Env):
         self.assertEqual(self.request("POST", f"/{self.token}/api/act", {"action": "dispatch", "task": task_id})[0], 200)
         state = json.loads(self.request("GET", f"/{self.token}/api/state")[1])
         self.assertEqual(state["tasks"][0]["status"], "ready")
+
+
+class WebLimitTests(WebTests):
+    def test_negative_or_huge_length_is_rejected(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest("POST", f"/{self.token}/api/submit", skip_host=True)
+        conn.putheader("Host", f"127.0.0.1:{self.port}")
+        conn.putheader("Content-Length", "-1")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 413)

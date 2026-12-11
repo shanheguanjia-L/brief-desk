@@ -54,7 +54,7 @@ class Ledger:
     def charge(self, task_id, provider, usd, estimated):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         row = {"at": datetime.now().isoformat(timespec="seconds"), "task": task_id, "provider": provider,
-               "usd": round(float(usd), 4), "estimated": bool(estimated)}
+               "usd": round(float(usd), 6), "estimated": bool(estimated)}
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)

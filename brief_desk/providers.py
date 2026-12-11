@@ -40,6 +40,14 @@ class Result:
     estimated: bool
 
 
+def _allow(rules):
+    """每條規則各給一次 --allowedTools，指令裡有逗號也不會被切開。"""
+    argv = []
+    for rule in rules:
+        argv += ["--allowedTools", rule]
+    return argv
+
+
 def build(provider, mode, cwd, prompt, budget_usd=None, agent_commands=(), out_file=None):
     """回傳 (argv, 要從 stdin 送的文字)。"""
     if mode not in MODES:
@@ -54,10 +62,10 @@ def build(provider, mode, cwd, prompt, budget_usd=None, agent_commands=(), out_f
         if mode == "brief":
             argv += ["--permission-mode", "dontAsk"]
         elif mode == "review":
-            argv += ["--permission-mode", "dontAsk", "--allowedTools", READ_TOOLS]
+            argv += ["--permission-mode", "dontAsk"] + _allow(READ_TOOLS.split(","))
         else:
-            allowed = [READ_TOOLS, "Edit", "Write"] + [f"Bash({c})" for c in (*SAFE_GIT, *agent_commands)]
-            argv += ["--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed)]
+            rules = READ_TOOLS.split(",") + ["Edit", "Write"] + [f"Bash({c})" for c in (*SAFE_GIT, *agent_commands)]
+            argv += ["--permission-mode", "acceptEdits"] + _allow(rules)
         return argv, prompt
     if provider["kind"] == "codex":
         sandbox = "workspace-write" if mode == "implement" else "read-only"
@@ -66,8 +74,7 @@ def build(provider, mode, cwd, prompt, budget_usd=None, agent_commands=(), out_f
             argv += ["-m", provider["model"]]
         if out_file:
             argv += ["-o", out_file]
-        argv.append(prompt)
-        return argv, None
+        return argv, prompt  # 提示從標準輸入送，不放在指令列（別的使用者用 ps 看得到指令列）
     raise ValueError(provider["kind"])
 
 

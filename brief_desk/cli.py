@@ -132,7 +132,13 @@ def cmd_doctor(args):
     print(("! " if same else "✓ ") + ("驗收和實作是同一家（較弱）" if same else "驗收和實作是不同家"))
     line(bool(shutil.which("git")), "git")
     for project in cfg["projects"]:
-        line(gitops.is_repo(project["path"]), f"專案 {project['id']}：{project['path']}")
+        repo = gitops.is_repo(project["path"])
+        line(repo, f"專案 {project['id']}：{project['path']}")
+        if repo:
+            has_base = gitops.git(project["path"], "rev-parse", "--verify", "-q", project["base_branch"],
+                                  check=False) != ""
+            line(has_base, f"專案 {project['id']} 的主分支 {project['base_branch']}"
+                 + ("" if has_base else " 不存在（至少要有一個提交）"))
     if cfg["telegram"]["enabled"]:
         try:
             telegram.load(cfg["telegram"]["token_file"])
@@ -183,6 +189,9 @@ def cmd_serve(args):
 
 def cmd_submit(args):
     desk = _desk()
+    if not desk.cfg["projects"]:
+        print("設定檔裡還沒有任何專案，先在 config.toml 加一個 [[projects]]。", file=sys.stderr)
+        return 2
     project = args.project or desk.suggest(args.sentence, 1)[0]["id"]
     task = desk.create(args.sentence, project)
     task = desk.draft(task["id"])
@@ -221,7 +230,11 @@ def cmd_list(args):
 def cmd_action(args):
     desk = _desk()
     try:
-        if args.action == "approve":
+        if args.action == "dispatch":
+            desk.dispatch(args.task, use_original=args.original)
+            task = desk.work(args.task)
+            print(harness.STATUS_TEXT[task["status"]])
+        elif args.action == "approve":
             desk.approve(args.task)
         elif args.action == "revert":
             desk.revert(args.task)
@@ -258,9 +271,13 @@ def main(argv=None):
     p.add_argument("--yes", action="store_true", help="不問，直接用整理結果交出去")
     p.set_defaults(fn=cmd_submit)
     sub.add_parser("list", help="看最近的任務").set_defaults(fn=cmd_list)
-    for name in ("approve", "revert", "cancel", "stop", "resume"):
-        p = sub.add_parser(name)
+    helps = {"dispatch": "把整理好的任務交出去並開始做", "approve": "合併驗收過的任務", "revert": "還原已合併的任務",
+             "cancel": "取消", "stop": "停止正在跑的任務", "resume": "接續中斷、停止、出錯或沒過的任務"}
+    for name, text in helps.items():
+        p = sub.add_parser(name, help=text)
         p.add_argument("task")
+        if name == "dispatch":
+            p.add_argument("--original", action="store_true", help="不用整理結果，用原句")
         p.set_defaults(fn=cmd_action, action=name)
     args = parser.parse_args(argv)
     try:

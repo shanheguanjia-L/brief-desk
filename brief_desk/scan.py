@@ -25,7 +25,7 @@ SECRET_PATTERNS = [
     ("金鑰欄位", re.compile(r"(?i)\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token|"
                          r"private[_-]?key|aws_secret_access_key|client[_-]?secret)\s*[:=：]\s*[\"']?"
                          r"[A-Za-z0-9_+/=-]{8,}(?![.(\w])")),
-    ("密碼欄位", re.compile(r"(?i)(?:password|passwd|pwd|密碼|口令)\s*[:=：]\s*[\"']?[^\s\"'<>]{4,}")),
+    ("密碼欄位", re.compile(r"(?i)(?:password|passwd|pwd|密碼|口令)[\s*_`]*[:=：][\s*_`]*\s*[\"']?[^\s\"'<>]{4,}")),
     ("密碼", re.compile(r"(?i)(?:password\s+is|密碼\s*(?:是|為|设为|設為))\s*[\"'「]?[^\s\"'」<>]{4,}")),
     ("連線字串裡的帳密", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@")),
 ]

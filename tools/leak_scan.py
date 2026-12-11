@@ -106,9 +106,10 @@ def main(argv):
         else:
             names = filter(None, git("ls-files", "-z").split(b"\0"))
             items = ((n.decode(), (ROOT / n.decode()).read_bytes()) for n in names if (ROOT / n.decode()).is_file())
-        for name, data in items:
-            check_blob(f"{name}（檔名）", name.encode(), words, problems, secrets=False)
-            check_blob(name, data, words, problems)
+        for number, (name, data) in enumerate(items, 1):
+            safe = name if not scan.find_words(name, words) else f"第 {number} 個檔案（檔名本身含敏感字）"
+            check_blob(f"{safe}（檔名）", name.encode(), words, problems, secrets=False)
+            check_blob(safe, data, words, problems)
 
     if problems:
         print("外流檢查沒過（為了不再外流，這裡不印出是哪個字）：", file=sys.stderr)

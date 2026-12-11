@@ -64,7 +64,9 @@ def make_server(desk, port, token, spawn=None):
                 return self._send(403, {"error": "不允許"})
             route = self.path[len(token) + 1:]
             try:
-                length = min(int(self.headers.get("Content-Length", 0)), 100_000)
+                length = int(self.headers.get("Content-Length", 0))
+                if not 0 <= length <= 100_000:
+                    return self._send(413, {"error": "內容太大或長度不對"})
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 return self._send(400, {"error": "格式不對"})

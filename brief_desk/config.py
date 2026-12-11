@@ -45,6 +45,8 @@ def parse(raw, source="設定"):
     vault["path"] = expand(vault["path"])
     vault.setdefault("read_folders", ["brief-desk"])
     vault.setdefault("max_context_chars", 20000)
+    _need(isinstance(vault["max_context_chars"], int) and not isinstance(vault["max_context_chars"], bool)
+          and 1000 <= vault["max_context_chars"] <= 200000, "[vault] max_context_chars 要是 1000～200000 的整數。")
     _need(all(isinstance(f, str) and not f.startswith(("/", "..")) for f in vault["read_folders"]),
           "[vault] read_folders 只能寫筆記庫裡的相對資料夾。")
 
@@ -94,6 +96,7 @@ def parse(raw, source="設定"):
         pid = item.get("id")
         _need(pid and isinstance(pid, str) and pid.replace("-", "").replace("_", "").isalnum(),
               "每個 [[projects]] 都要有 id（英數字、- 或 _）。")
+        _need(len(pid) <= 40, f"專案 id 太長（最多 40 個字元）：{pid}")
         _need(pid not in seen, f"專案 id 重複：{pid}")
         seen.add(pid)
         _need(item.get("path"), f"專案 {pid} 沒有 path。")

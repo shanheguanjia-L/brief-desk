@@ -302,3 +302,36 @@ class LivenessTests(Env):
         self.assertIn(task["status"], ("draft_ready", "error"))
         if task["status"] == "error":
             desk.cancel(task["id"])
+
+
+class ResumeDetailTests(Env):
+    def test_failed_resume_keeps_last_reason(self):
+        desk = self.desk(roles={"max_attempts": 1})
+        self.ai.verdicts = ["fail", "pass"]
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        self.assertEqual(desk.work(task["id"])["status"], "failed")
+        self.assertEqual(desk.resume(task["id"]), "work")
+        self.assertEqual(desk.work(task["id"])["status"], "ready")
+        last = [c for c in self.ai.calls if c["mode"] == "implement"][-1]["prompt"]
+        self.assertIn("上一次沒過的原因", last)
+
+    def test_dead_runner_task_can_be_resumed_from_cli(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        with desk.store.edit(task["id"]) as t:
+            t["status"] = "implementing"
+            t["runner"] = None
+        self.assertEqual(desk.resume(task["id"]), "work")
+
+    def test_no_budget_no_worktree(self):
+        desk = self.desk(budget={"per_task_usd": 0.1, "per_day_usd": 20.0})
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])  # 花掉 0.1，剛好用完
+        desk.dispatch(task["id"])
+        result = desk.work(task["id"])
+        self.assertEqual(result["status"], "budget_stopped")
+        self.assertFalse(result.get("worktree"))

@@ -59,7 +59,8 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 
 ## Known limitations
 
-- One task runs at a time.
+- One task, and one AI call, at a time (so concurrent requests cannot jointly overshoot the cap); new briefs wait while a task is running.
+- The cap is enforced within one brief-desk process; running `serve` and a CLI `submit` at the same time can jointly exceed the daily cap.
 - Only the `claude` and `codex` CLIs are supported.
 - The UI is in Traditional Chinese.
 - Notes that are not UTF-8, symlinks, and files that look like they contain secrets are never sent (they are listed as skipped).

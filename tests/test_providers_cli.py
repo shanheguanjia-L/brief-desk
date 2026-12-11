@@ -24,17 +24,19 @@ class BuildTests(unittest.TestCase):
         self.assertIn("--max-budget-usd", brief)
         self.assertNotIn("--allowedTools", brief)  # 整理不給任何工具
         review, _ = providers.build(CLAUDE, "review", "/w", "x")
-        self.assertEqual(review[review.index("--allowedTools") + 1], "Read,Grep,Glob")
-        work, _ = providers.build(CLAUDE, "implement", "/w", "x", agent_commands=["python3 -m unittest -q"])
-        allowed = work[work.index("--allowedTools") + 1]
+        self.assertEqual([review[i + 1] for i, a in enumerate(review) if a == "--allowedTools"], ["Read", "Grep", "Glob"])
+        work, _ = providers.build(CLAUDE, "implement", "/w", "x", agent_commands=["python3 -m unittest -q", "echo a,b"])
+        allowed = [work[i + 1] for i, a in enumerate(work) if a == "--allowedTools"]
+        self.assertIn("Bash(echo a,b)", allowed)
         self.assertIn("Bash(python3 -m unittest -q)", allowed)
         self.assertNotIn("WebFetch", allowed)
         self.assertNotIn("Bash(git push", allowed)
 
     def test_codex_sandbox_by_mode(self):
-        review, stdin = providers.build(CODEX, "review", "/w", "x")
+        review, stdin = providers.build(CODEX, "review", "/w", "私人筆記")
         self.assertEqual(review[review.index("-s") + 1], "read-only")
-        self.assertIsNone(stdin)
+        self.assertEqual(stdin, "私人筆記")
+        self.assertNotIn("私人筆記", " ".join(review))
         work, _ = providers.build(CODEX, "implement", "/w", "x")
         self.assertEqual(work[work.index("-s") + 1], "workspace-write")
 

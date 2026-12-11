@@ -99,7 +99,7 @@ class ScanTests(unittest.TestCase):
     def test_more_secret_formats(self):
         samples = ["sk_" + "live_" + "a1b2c3d4e5f6g7h8i9", "API_KEY=" + "abcd1234efgh5678",
                    "token: " + "\"zz_abcdefgh12345\"", "eyJ" + "hbGciOiJIUzI1.eyJzdWIiOjEyMzQ.SflKxwRJSMeKKF2QT4",
-                   "密碼是" + "abc123", "pass" + "word: 1234"]
+                   "密碼是" + "abc123", "pass" + "word: 1234", "**密" + "碼**：hunter22"]
         for sample in samples:
             self.assertTrue(scan.find_secrets(sample), sample)
         for fine in ["token = web.load_token(config.state_dir())", "token_file = \"~/.config/x.json\""]:
