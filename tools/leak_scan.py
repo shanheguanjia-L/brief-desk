@@ -168,10 +168,11 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 def _token_run_hits(tokens, wanted, longest):
     """tokens：[(詞, 行號)]。回傳「連續幾個完整的詞接起來剛好是清單裡的字」的起點行號。"""
     found = set()
-    for i in range(len(tokens)):
+    count = len(tokens)
+    for i in range(count):
         joined = ""
-        for token, _ in tokens[i:]:
-            joined += token
+        for j in range(i, count):  # 不切片：切片會複製整串，大檔會變成平方時間
+            joined += tokens[j][0]
             if len(joined) > longest:
                 break
             if joined in wanted:

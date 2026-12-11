@@ -24,6 +24,7 @@ import secrets
 import socket
 import subprocess
 import threading
+import time
 
 from . import budget, config, gitops, providers, rank, vault
 
@@ -126,8 +127,10 @@ class Desk:
     def _set(self, task_id, status, note=None, **fields):
         with self.store.edit(task_id) as task:
             # 鎖住檔案再檢查：已經取消的任務，不准被流程蓋回「實作中」「等你合併」之類的狀態
-            if task["status"] == "cancelled" and (status in ACTIVE or status == "ready"):
-                raise Cancelled()
+            if task["status"] == "cancelled" and status != "cancelled":
+                if status in ACTIVE or status == "ready":
+                    raise Cancelled()
+                return task  # 出錯、停止之類的結果也不蓋掉「已取消」，免得被接續後又去做
             task["status"] = status
             task.update(fields)
             if note:
@@ -233,9 +236,10 @@ class Desk:
         """服務啟動時：上次跑到一半的任務一律標「中斷」，不自動重跑。"""
         for task in self.store.all():
             if task["status"] in ACTIVE and not self._alive(task):
-                self._set(task["id"], "interrupted", "服務重啟時這件正在跑；結果不確定，等你按「接續」。",
+                self._set(task["id"], "interrupted", "跑它的程式已經結束（服務重啟、當機或被關掉）；結果不確定，等你按「接續」。",
                           interrupted_from=task["status"])
-                self.notify(f"任務 {task['id']} 在服務重啟時中斷了，要繼續請按接續。", task["id"],
+                self.notify(f"任務 {task['id']} 中斷了：跑它的程式已經結束（服務重啟、當機或被關掉）。"
+                            "要繼續請按接續。", task["id"],
                             [("接續", "resume"), ("取消", "cancel")])
 
     def suggest(self, sentence, limit=3):
@@ -316,7 +320,7 @@ class Desk:
     # ---- 交出去之後 ---------------------------------------------------------------------
     def dispatch(self, task_id, use_original=False):
         """交出去：從這一刻起就拿著「正在跑」鎖（排隊中也算），接著要呼叫 work()，work 結束時放鎖。"""
-        mine = self._claim(task_id)
+        mine = self._claim(task_id, reentrant=False)  # 網頁和 Telegram 同時按，只有一個算數
         try:
             return self._dispatch(task_id, use_original)
         except BaseException:
@@ -505,7 +509,19 @@ class Desk:
     # ---- 人按的按鈕 ----------------------------------------------------------------------
     def approve(self, task_id, auto=False):
         # 合併中也算「正在跑」：別的行程不能同時接續或再合併；人按的連點兩下也只做一次
-        mine = self._claim(task_id, reentrant=auto)
+        if auto:
+            mine = self._claim(task_id)
+        else:  # 剛出現「等你合併」時流程可能還在送通知：等它最多 10 秒，不要叫人重按
+            for _ in range(100):
+                try:
+                    mine = self._claim(task_id, reentrant=False)
+                    break
+                except TaskError:
+                    if task_id not in self._held:
+                        raise
+                    time.sleep(0.1)
+            else:
+                raise TaskError("這件正在處理中，請等它做完。")
         try:
             return self._approve(task_id, auto)
         finally:
@@ -590,10 +606,9 @@ class Desk:
         回傳下一步：work（繼續做）、review（只重新驗收）、draft（回到確認整理結果）、
         merged／ready（合併到一半中斷，已查清楚結果）。"""
         # 拿得到鎖＝沒有任何行程（包括 AI 本身）在跑它；拿不到（或這個服務自己正拿著）會直接報錯
-        try:
-            self._claim(task_id, reentrant=False)
-        except TaskError:
-            raise TaskError("這件正在跑或排隊中，不能再接續一次。") from None
+        if task_id in self._held:
+            raise TaskError("這件正在跑或排隊中，不能再接續一次。")
+        self._claim(task_id, reentrant=False)
         try:
             next_step = self._resume(task_id)
         except BaseException:

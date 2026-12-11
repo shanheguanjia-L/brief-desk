@@ -155,7 +155,9 @@ def _wait(process, provider, stdin_text, should_stop, out_file):
         text = str(data.get("result") or "")
         if process.returncode != 0 or data.get("is_error") or not text:
             raise ProviderError(f"{provider['name']} 失敗：{(text or stderr or stdout)[-500:]}", cost)
-        return Result(text, cost or 0.0, False)
+        if cost is None:  # 成功但沒附花費：用估算值，並標成估算
+            return Result(text, provider["estimated_usd_per_run"], True)
+        return Result(text, cost, False)
     text = Path(out_file).read_text(encoding="utf-8") if Path(out_file).exists() else stdout
     if process.returncode != 0 or not text.strip():
         raise ProviderError(f"{provider['name']} 失敗：{(stderr or stdout)[-500:]}",

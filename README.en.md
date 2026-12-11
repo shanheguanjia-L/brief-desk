@@ -60,6 +60,7 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 ## Known limitations
 
 - One task, and one AI call, at a time (so concurrent requests cannot jointly overshoot the cap); new briefs wait while a task is running.
+- If the server is killed hard (`kill -9`, power off), the AI call in flight may be under-recorded; trust your provider's billing.
 - The cap is enforced within one brief-desk process; running `serve` and a CLI `submit` at the same time can jointly exceed the daily cap.
 - Only the `claude` and `codex` CLIs are supported.
 - The UI is in Traditional Chinese.
