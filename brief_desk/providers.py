@@ -21,7 +21,8 @@ import time
 
 MODES = ("brief", "review", "implement")
 READ_TOOLS = "Read,Grep,Glob"
-SAFE_GIT = ("git status*", "git diff*", "git log*", "git show*")
+# 寫死完整指令、不用萬用字元：git log／diff 加上 --output= 就能寫檔，所以不開放任意參數。
+SAFE_GIT = ("git status", "git diff", "git diff --stat", "git log --oneline -20")
 
 
 class ProviderError(Exception):
@@ -105,6 +106,9 @@ def run(provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), shou
                 break
             except subprocess.TimeoutExpired:
                 pending_input = None
+            except KeyboardInterrupt:  # 命令列按 Ctrl-C：AI 在自己的行程群組裡，要自己收掉
+                _kill(process)
+                raise
             if should_stop():
                 _kill(process)
                 process.communicate()

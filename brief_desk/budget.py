@@ -7,6 +7,7 @@ Codex 不回報花費，用設定裡的 estimated_usd_per_run 估算（畫面會
 from datetime import date, datetime
 import fcntl
 import json
+import os
 from pathlib import Path
 
 
@@ -54,6 +55,7 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         row = {"at": datetime.now().isoformat(timespec="seconds"), "task": task_id, "provider": provider,
                "usd": round(float(usd), 4), "estimated": bool(estimated)}
-        with open(self.path, "a", encoding="utf-8") as handle:
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             handle.write(json.dumps(row) + "\n")

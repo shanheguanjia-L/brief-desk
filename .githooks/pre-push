@@ -1,2 +1,3 @@
 #!/bin/sh
-exec python3 "$(git rev-parse --show-toplevel)/tools/leak_scan.py"
+# 推送前掃整段歷史（包含提交訊息、作者、已刪掉但留在歷史裡的內容）。
+exec python3 "$(git rev-parse --show-toplevel)/tools/leak_scan.py" --history

@@ -25,7 +25,8 @@ write back to vault ◀── you press "merge" (one-click revert) ◀── ano
 
 ```bash
 git clone <this repo> && cd brief-desk
-python3 -m pip install --user .      # or run without installing: python3 -m brief_desk
+python3 -m venv ~/.brief-desk && ~/.brief-desk/bin/pip install .   # or pipx install . ; or python3 -m brief_desk
+export PATH="$HOME/.brief-desk/bin:$PATH"
 brief-desk init                      # config, vault at ~/brief-vault, demo project at ~/brief-demo
 brief-desk doctor
 brief-desk submit "add a subtract function to the calculator"
@@ -55,6 +56,21 @@ brief-desk serve                     # local web UI (127.0.0.1 only) and optiona
 8. **Terms of service are your responsibility.** brief-desk never handles logins; it runs the CLIs you signed in to, like you typing in a terminal. Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance) says subscription usage limits assume ordinary individual use and third parties may not route requests through users' subscription credentials — if you build a service for others, use an API key. We have not reviewed every provider's terms; check that your plan allows this kind of automation.
 
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
+
+## Known limitations
+
+- One task runs at a time.
+- Only the `claude` and `codex` CLIs are supported.
+- The UI is in Traditional Chinese.
+- Notes that are not UTF-8, symlinks, and files that look like they contain secrets are never sent (they are listed as skipped).
+- Tasks interrupted by a restart or Ctrl-C wait for `brief-desk resume <id>`; nothing is re-run on its own.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -t .
+git config core.hooksPath .githooks   # leak scan on commit, commit message, and full history before push
+```
 
 ## License
 

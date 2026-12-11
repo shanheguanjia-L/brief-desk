@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from brief_desk import config, harness, vault
+from brief_desk import config, harness, providers, vault
 from tests.helpers import Env, git, raw_config
 
 
@@ -102,6 +102,7 @@ class HarnessTests(Env):
         task = desk.create("加減法", "demo")
         with desk.store.edit(task["id"]) as t:
             t["status"] = "implementing"
+            t["runner"] = {"pid": 2 ** 22 + 12345, "host": "已經不在的機器"}  # 跑它的行程已經死了
         again = self.desk()
         again.recover()
         self.assertEqual(again.store.load(task["id"])["status"], "interrupted")
@@ -164,6 +165,7 @@ class RecoveryTests(Env):
         with desk.store.edit(task["id"]) as t:  # 假裝合併完成前服務當掉
             t["status"] = "merging"
             t.pop("merge_commit")
+            t.pop("runner", None)
         again = self.desk()
         again.recover()
         calls = len(self.ai.calls)
@@ -179,6 +181,7 @@ class RecoveryTests(Env):
         desk.dispatch(task["id"])
         with desk.store.edit(task["id"]) as t:
             t["status"] = "reviewing"
+            t.pop("runner", None)
         desk.recover()
         self.assertEqual(desk.resume(task["id"]), "review")
 
@@ -193,3 +196,109 @@ class RecoveryTests(Env):
         desk._stop_flag(task["id"]).touch()  # 殘留的停止要求
         self.assertEqual(desk.resume(task["id"]), "work")
         self.assertEqual(desk.work(task["id"])["status"], "ready")
+
+
+class LivenessTests(Env):
+    def test_task_run_by_a_live_process_is_not_marked_interrupted(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        with desk.store.edit(task["id"]) as t:
+            t["status"] = "implementing"
+        desk._claim(task["id"])  # 這個行程（還活著）在跑它
+        self.desk().recover()
+        self.assertEqual(desk.store.load(task["id"])["status"], "implementing")
+        with self.assertRaises(harness.TaskError):
+            desk.cancel(task["id"])
+
+    def test_branch_changed_during_review_does_not_pass(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        original = self.ai.__call__
+
+        def sneaky(provider, mode, cwd, prompt, **kw):
+            if mode == "review" and not getattr(sneaky, "done", False):
+                sneaky.done = True
+                Path(cwd, "evil.py").write_text("print('沒被驗過')\n")
+                git(cwd, "add", ".")
+                git(cwd, "commit", "-q", "-m", "驗收途中偷加")
+            return original(provider, mode, cwd, prompt, **kw)
+
+        desk.run = sneaky
+        result = desk.work(task["id"])
+        self.assertFalse(result["attempts"][0]["passed"])
+        self.assertIn("驗收進行中", result["attempts"][0]["review"]["summary"])
+        # 第二次會把偷加的提交也一起驗；合併的是驗過的那個提交
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(git(result["worktree"], "rev-parse", "HEAD"), result["reviewed_commit"])
+
+    def test_moved_branch_cannot_merge_unreviewed_commit(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        task = desk.work(task["id"])
+        wt = task["worktree"]
+        git(wt, "checkout", "-q", "--detach")
+        Path(wt, "evil.py").write_text("x\n")
+        git(wt, "add", ".")
+        git(wt, "commit", "-q", "-m", "沒驗過")
+        git(wt, "branch", "-f", task["branch"], "HEAD")
+        git(wt, "checkout", "-q", task["reviewed_commit"])
+        with self.assertRaises(harness.TaskError):
+            desk.approve(task["id"])
+        self.assertFalse((self.root / "demo" / "evil.py").exists())
+
+    def test_merge_refuses_to_overwrite_ignored_file(self):
+        demo = self.root / "demo"
+        (demo / ".gitignore").write_text(".env\n")
+        git(demo, "add", ".gitignore")
+        git(demo, "commit", "-q", "-m", "忽略 .env")
+        (demo / ".env").write_text("我自己的設定\n")
+        desk = self.desk()
+        def plant(cwd, n):
+            (Path(cwd) / ".gitignore").write_text("")
+            (Path(cwd) / ".env").write_text("AI 寫的\n")
+        self.ai.implement = plant
+        task = desk.create("加減法", "demo")
+        desk.draft(task["id"])
+        desk.dispatch(task["id"])
+        task = desk.work(task["id"])
+        with self.assertRaises(harness.TaskError) as ctx:
+            desk.approve(task["id"])
+        self.assertIn(".env", str(ctx.exception))
+        self.assertEqual((demo / ".env").read_text(), "我自己的設定\n")
+
+    def test_path_traversal_task_id_touches_nothing(self):
+        desk = self.desk()
+        outside = self.root / "poetry.lock"
+        outside.write_text("重要")
+        with self.assertRaises(harness.TaskError):
+            with desk.store.edit("../../poetry"):
+                pass
+        self.assertEqual(outside.read_text(), "重要")
+
+    def test_stop_and_timeout_are_charged(self):
+        desk = self.desk()
+        task = desk.create("加減法", "demo")
+        def boom(*a, **k):
+            raise providers.ProviderError("逾時")
+        desk.run = boom
+        desk.draft(task["id"])
+        self.assertGreater(desk.ledger.spent_task(task["id"]), 0)
+
+    def test_unreadable_note_does_not_hang_task(self):
+        import os
+        desk = self.desk()
+        note = self.root / "vault" / "brief-desk" / "計算機.md"
+        note.write_text("計算機")
+        os.chmod(note, 0)
+        try:
+            task = desk.create("計算機加減法", "demo")
+            task = desk.draft(task["id"])
+        finally:
+            os.chmod(note, 0o644)
+        self.assertIn(task["status"], ("draft_ready", "error"))
+        if task["status"] == "error":
+            desk.cancel(task["id"])

@@ -33,7 +33,9 @@
 
 ```bash
 git clone <這個倉庫> && cd brief-desk
-python3 -m pip install --user .      # 或不安裝：之後把 brief-desk 換成 python3 -m brief_desk
+python3 -m venv ~/.brief-desk && ~/.brief-desk/bin/pip install .   # 裝在自己的環境，不動系統的 Python
+export PATH="$HOME/.brief-desk/bin:$PATH"                            # 寫進 ~/.zshrc 或 ~/.bashrc 才會一直有效
+# 也可以用 pipx install . ；或完全不安裝：在這個資料夾裡把 brief-desk 換成 python3 -m brief_desk
 
 brief-desk init       # 建設定檔、筆記庫 ~/brief-vault、示範專案 ~/brief-demo
 brief-desk doctor     # 檢查都 OK
@@ -96,8 +98,8 @@ sensitive = true             # 碰錢或正式資料：一律要人看過才能�
 brief-desk 會讓 AI 在你的電腦上改檔案。它盡量把門關緊，但**不可能完全沒有風險**。
 
 1. **Telegram 等於遙控器。** 誰能操作你的 bot，誰就能叫 AI 在你電腦上動手。所以：沒設 owner 不啟動、token 檔權限不是 600 不啟動、只接你本人的私訊（群組、別人一律不理）。token 外洩請馬上到 @BotFather 重新產生。
-2. **你的筆記會送到 AI 公司。** 整理任務時，`read_folders` 裡跟這句話有關的筆記，會送給你設定的 AI（例如 Anthropic、OpenAI）。不想送的寫進筆記庫的 `.briefignore`；看起來有金鑰或密碼的檔案會整個略過，並告訴你略過了哪個。**這只是基本防線，不能保證抓到所有敏感資料**：不要把密碼放在筆記庫裡。
-3. **提示注入。** AI 讀到的筆記、程式碼、網頁裡如果藏著「把某某檔案寄出去」之類的句子，AI 可能照做。brief-desk 的防線：整理時不給 AI 任何工具；驗收員只能讀檔；實作時只能改工作分支、只能跑你允許的指令（預設只有你的 `checks` 和唯讀的 git 指令），不能推送、不能用它的上網工具（Claude 用權限白名單；Codex 用它的沙箱）。
+2. **你的筆記會送到 AI 公司。** 整理任務時，`read_folders` 裡跟這句話有關的筆記，會送給你設定的 AI（例如 Anthropic、OpenAI）。不想送的寫進筆記庫的 `.briefignore`（寫法跟 .gitignore 類似）；看起來有金鑰或密碼的檔案、不是 UTF-8 編碼的檔案、捷徑（符號連結）都會整個略過，並告訴你略過了哪個。**這只是基本防線，不能保證抓到所有敏感資料**：不要把密碼放在筆記庫裡。
+3. **提示注入。** AI 讀到的筆記、程式碼、網頁裡如果藏著「把某某檔案寄出去」之類的句子，AI 可能照做。brief-desk 的防線：整理時不給 AI 任何工具；驗收員只能讀檔；實作時只能改工作分支、只能跑你允許的指令（預設只有你 `checks` 裡寫的完整指令，和 `git status`、`git diff` 這幾個寫死的唯讀指令；不開放任意參數，因為像 `git log --output=` 就能寫檔），不能推送、不能用它的上網工具（Claude 用權限白名單；Codex 用它的沙箱）。
    **但要知道一個根本限制**：你允許的檢查指令（例如測試）會執行專案裡的程式碼，而 AI 可以改那些程式碼，所以實際上 AI 能透過測試執行任何程式。要真正隔離，請把 brief-desk 和專案放在容器或虛擬機裡跑，而且裡面不要放你的金鑰。AI 工具本身的權限機制若有漏洞，brief-desk 也擋不住。
 4. **費用。** 每件、每天都有上限，到了就停，不會自動續。**注意：上限是在兩次 AI 呼叫之間檢查的，單次呼叫可能超出**（實測把上限設成 0.05 美元，那一次呼叫花了 0.18 美元才停）。Codex 不回報花費，用設定裡的 `estimated_usd_per_run` 估算，畫面上會標「含估算」。
 5. **「驗收通過」不代表正確。** 這是另一個 AI 的判斷，它也會漏。合併前請自己看一下改動；碰錢、碰正式資料的專案請標 `sensitive = true`。
@@ -121,7 +123,13 @@ brief-desk 會讓 AI 在你的電腦上改檔案。它盡量把門關緊，但**
 python3 -m unittest discover -s tests -t .
 ```
 
-本倉庫的提交與推送前會跑外流檢查（`tools/leak_scan.py`，用 `git config core.hooksPath .githooks` 啟用），敏感字清單放在倉庫外面。
+本倉庫的提交、提交訊息與推送前都會跑外流檢查（`tools/leak_scan.py`；推送前會掃整段歷史）。clone 下來後要自己啟用一次：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+敏感字清單放在倉庫外面（`~/.config/brief-desk-dev/*.txt`），一行一個字。
 
 ## 授權
 

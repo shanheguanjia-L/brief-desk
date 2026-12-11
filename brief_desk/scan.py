@@ -20,7 +20,13 @@ SECRET_PATTERNS = [
     ("Google API 金鑰", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("Telegram bot token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
-    ("密碼欄位", re.compile(r"(?i)(?:password|passwd|pwd|密碼)\s*[:=：]\s*[\"']?[^\s\"'<>]{6,}")),
+    ("Stripe 金鑰", re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}")),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("金鑰欄位", re.compile(r"(?i)\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token|"
+                         r"private[_-]?key|aws_secret_access_key|client[_-]?secret)\s*[:=：]\s*[\"']?"
+                         r"[A-Za-z0-9_+/=-]{8,}(?![.(\w])")),
+    ("密碼欄位", re.compile(r"(?i)(?:password|passwd|pwd|密碼|口令)\s*[:=：]\s*[\"']?[^\s\"'<>]{4,}")),
+    ("密碼", re.compile(r"(?i)(?:password\s+is|密碼\s*(?:是|為|设为|設為))\s*[\"'「]?[^\s\"'」<>]{4,}")),
     ("連線字串裡的帳密", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@")),
 ]
 

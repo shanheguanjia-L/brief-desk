@@ -198,7 +198,13 @@ def cmd_submit(args):
     else:
         use_original = False
     desk.dispatch(task["id"], use_original=use_original)
-    task = desk.work(task["id"])
+    try:
+        task = desk.work(task["id"])
+    except KeyboardInterrupt:
+        current = desk.store.load(task["id"])["status"]
+        desk._set(task["id"], "interrupted", "命令列被中斷（Ctrl-C）", interrupted_from=current, runner=None)
+        print(f"\n已中斷。要繼續：brief-desk resume {task['id']}")
+        return 130
     print(f"\n任務 {task['id']}：{harness.STATUS_TEXT[task['status']]}")
     return 0
 

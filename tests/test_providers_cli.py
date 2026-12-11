@@ -25,9 +25,9 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("--allowedTools", brief)  # 整理不給任何工具
         review, _ = providers.build(CLAUDE, "review", "/w", "x")
         self.assertEqual(review[review.index("--allowedTools") + 1], "Read,Grep,Glob")
-        work, _ = providers.build(CLAUDE, "implement", "/w", "x", agent_commands=["python3 -m unittest -q*"])
+        work, _ = providers.build(CLAUDE, "implement", "/w", "x", agent_commands=["python3 -m unittest -q"])
         allowed = work[work.index("--allowedTools") + 1]
-        self.assertIn("Bash(python3 -m unittest -q*)", allowed)
+        self.assertIn("Bash(python3 -m unittest -q)", allowed)
         self.assertNotIn("WebFetch", allowed)
         self.assertNotIn("Bash(git push", allowed)
 
@@ -135,3 +135,62 @@ class LeakScanTests(unittest.TestCase):
             self.assertEqual(done.returncode, 1)
             self.assertIn("bad.md:1", done.stderr)
             self.assertNotIn("範例機密公司", done.stderr + done.stdout)
+
+
+class LeakScanBypassTests(unittest.TestCase):
+    WORD = "範例機密公司"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.repo = tmp / "r"
+        shutil.copytree(ROOT / "tools", self.repo / "tools")
+        shutil.copytree(ROOT / "brief_desk", self.repo / "brief_desk",
+                        ignore=shutil.ignore_patterns("__pycache__", "examples"))
+        words = tmp / "words.txt"
+        words.write_text(self.WORD + "\n", encoding="utf-8")
+        self.env = {**os.environ, "BRIEF_DESK_SENSITIVE": str(words)}
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "開始")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *a):
+        subprocess.run(["git", *a], cwd=self.repo, check=True, capture_output=True)
+
+    def scan(self, *a):
+        return subprocess.run([sys.executable, "tools/leak_scan.py", *a], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True).returncode
+
+    def staged(self, data):
+        (self.repo / "x.txt").write_bytes(data)
+        self.git("add", "x.txt")
+        return self.scan("--staged")
+
+    def test_hidden_forms_are_caught(self):
+        w = self.WORD
+        self.assertEqual(self.staged(w[:3].encode() + b"\n" + w[3:].encode()), 1)   # 拆兩行
+        self.assertEqual(self.staged(w.encode("utf-16")), 1)                        # UTF-16
+        self.assertEqual(self.staged(w.encode("big5")), 1)                          # Big5
+        self.assertEqual(self.staged(b"\0" + w.encode()), 1)                        # 檔頭放 NUL
+        import urllib.parse
+        self.assertEqual(self.staged(urllib.parse.quote(w).encode()), 1)            # URL 編碼
+        self.assertEqual(self.staged(w.encode("unicode_escape")), 1)                # \\u 跳脫
+        self.assertEqual(self.staged("沒問題".encode()), 0)
+
+    def test_commit_message_and_history(self):
+        msg = Path(self.tmp.name) / "msg"
+        msg.write_text(f"修正 {self.WORD} 的東西", encoding="utf-8")
+        self.assertEqual(self.scan("--message", str(msg)), 1)
+        self.assertEqual(self.scan("--history"), 0)
+        (self.repo / "y.txt").write_text(self.WORD, encoding="utf-8")
+        self.git("add", "y.txt")
+        self.git("commit", "-q", "--no-verify", "-m", "加")
+        self.git("rm", "-q", "y.txt")
+        self.git("commit", "-q", "--no-verify", "-m", "刪")
+        self.assertEqual(self.scan(), 0)              # 現在的檔案是乾淨的
+        self.assertEqual(self.scan("--history"), 1)   # 但歷史裡還有，推送前會擋

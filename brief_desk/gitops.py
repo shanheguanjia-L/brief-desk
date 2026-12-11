@@ -55,8 +55,8 @@ def is_ancestor(repo, commit, branch):
     return done.returncode == 0
 
 
-def diff(repo, base, branch, limit=60000):
-    text = git(repo, "diff", f"{base}...{branch}", "--stat", "--patch")
+def diff(repo, base, commit, limit=60000):
+    text = git(repo, "diff", f"{base}...{commit}", "--stat", "--patch")
     return text if len(text) <= limit else text[:limit] + "\n…（差異太長，後面截掉）"
 
 
@@ -67,15 +67,37 @@ def fingerprint(cwd):
     return head(cwd) + ":" + hashlib.sha256((status + "\n" + pending).encode()).hexdigest()[:16]
 
 
-def merge(repo, branch, base_branch, tag, message):
-    """把工作分支合併進主分支。先打備份標記；有衝突就放棄，主分支保持原樣。"""
+def overwritten_untracked(repo, commit):
+    """合併 commit 會不會蓋到主專案裡沒被 git 追蹤的檔（包括被 .gitignore 忽略的，例如 .env）。
+
+    git 合併時會直接覆蓋被忽略的檔，所以要自己先擋。"""
+    base = git(repo, "merge-base", "HEAD", commit)
+    changed = set(filter(None, git(repo, "diff", "--name-only", "-z", "--no-renames", base, commit).split("\0")))
+    untracked = set(filter(None, git(repo, "ls-files", "--others", "-z").split("\0")))
+    hits = changed & untracked
+    for path in changed:  # 也擋「改動的檔案位置現在被一個沒追蹤的資料夾或檔案占著」
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in untracked:
+                hits.add(prefix)
+    return sorted(hits)
+
+
+def merge(repo, commit, base_branch, tag, message):
+    """把驗收過的那個提交合併進主分支。先打備份標記；有衝突就放棄，主分支保持原樣。
+
+    用提交編號而不是分支名稱：驗收之後有人移動分支，也不會合進沒驗收過的東西。"""
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         raise GitError("主專案有還沒提交的改動，先處理好再合併（brief-desk 不會蓋掉你的東西）。")
     current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if current != base_branch:
         raise GitError(f"主專案現在在 {current} 分支，不是 {base_branch}。切回 {base_branch} 再合併。")
+    clash = overwritten_untracked(repo, commit)
+    if clash:
+        raise GitError("合併會蓋掉主專案裡沒被 git 追蹤的檔案（可能是你的設定或密碼檔），已拒絕：" + "、".join(clash[:10]))
     git(repo, "tag", tag, "HEAD")
-    done = subprocess.run(["git", *_identity_args(repo), "merge", "--no-ff", "-m", message, branch],
+    done = subprocess.run(["git", *_identity_args(repo), "merge", "--no-ff", "-m", message, commit],
                           cwd=repo, capture_output=True, text=True)
     if done.returncode != 0:
         git(repo, "merge", "--abort", check=False)

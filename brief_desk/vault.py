@@ -14,6 +14,7 @@ from datetime import date
 import fnmatch
 from pathlib import Path
 import re
+import shlex
 
 from . import scan
 
@@ -74,7 +75,7 @@ def check(path):
         raise VaultError(
             f"找不到筆記庫：{root} 裡沒有 {MARKER}/ 資料夾。\n"
             f"brief-desk 一定要有筆記庫才能啟動。建立方式：\n"
-            f"  brief-desk init-vault {root}\n"
+            f"  brief-desk init-vault {shlex.quote(str(root))}\n"
             f"（之後可以用 Obsidian 打開這個資料夾。）")
     return root
 
@@ -83,22 +84,43 @@ def load_ignore(root):
     path = Path(root) / ".briefignore"
     if not path.exists():
         return []
-    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")]
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VaultError(f"{path} 不是 UTF-8 編碼，讀不懂哪些檔不能送，為了安全這次不送任何筆記。請另存成 UTF-8。") from exc
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
 def ignored(rel, patterns):
+    """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`*.secret.md` 都可以。"""
     rel = rel.replace("\\", "/")
-    for pattern in patterns:
-        if pattern.endswith("/"):
-            folder = pattern.rstrip("/")
-            if rel == folder or rel.startswith(folder + "/") or fnmatch.fnmatch(rel.split("/")[0], folder):
+    parts = rel.split("/")
+    for raw in patterns:
+        pattern = raw.strip().lstrip("/").rstrip("/")
+        if not pattern:
+            continue
+        if "/" in pattern:
+            if rel == pattern or rel.startswith(pattern + "/") or fnmatch.fnmatch(rel, pattern) \
+                    or fnmatch.fnmatch(rel, pattern + "/*"):
                 return True
-            if any(fnmatch.fnmatch(part, folder) for part in rel.split("/")[:-1]):
-                return True
-        elif fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], pattern):
+        elif any(fnmatch.fnmatch(part, pattern) for part in parts):
             return True
     return False
+
+
+def _read_note(root, rel):
+    """回傳 (內容, 不送的原因)。捷徑、讀不到、不是 UTF-8 的檔都不送。"""
+    path = root / rel
+    if path.is_symlink() or not path.resolve().is_relative_to(root):
+        return None, "是捷徑（符號連結），可能指到筆記庫外面，不送出"
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, f"讀不到（{exc.strerror or exc}）"
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "不是 UTF-8 編碼，沒辦法檢查有沒有密碼，為了安全不送出"
 
 
 _ASCII = re.compile(r"[a-z0-9][a-z0-9_-]{2,}")
@@ -135,17 +157,20 @@ def collect(vault_cfg, sentence, project_id):
             candidates.append(rel)
 
     def score(rel):
-        text = (root / rel).read_text(encoding="utf-8", errors="replace").lower()
+        text = (_read_note(root, rel)[0] or "").lower()
         return sum(text.count(w) + 3 * rel.lower().count(w) for w in words)
 
     scored = sorted(((score(rel), rel) for rel in candidates), key=lambda x: (-x[0], x[1]))
-    ordered = [r for r in always if (root / r).exists()] + [rel for s, rel in scored if s > 0]
+    ordered = [r for r in always if (root / r).exists() or (root / r).is_symlink()] + [rel for s, rel in scored if s > 0]
     used, skipped, parts, total = [], [], [], 0
     for rel in ordered:
         if ignored(rel, patterns):
             skipped.append((rel, ".briefignore 列了它"))
             continue
-        text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        text, why = _read_note(root, rel)
+        if text is None:
+            skipped.append((rel, why))
+            continue
         secrets = scan.find_secrets(text)
         if secrets:
             skipped.append((rel, f"疑似{secrets[0][0]}（第 {secrets[0][1]} 行），整個檔不送出"))
@@ -169,11 +194,19 @@ def record(vault_cfg, task):
     log = root / MARKER / "產品紀錄.md"
     if not log.exists():
         log.write_text(TEMPLATES[f"{MARKER}/產品紀錄.md"], encoding="utf-8")
+    note = root / MARKER / "專案" / f"{task['project']}.md"
+    for target in (log, note):  # 不是 UTF-8 的檔不去動它，免得寫成兩種編碼混在一起
+        if target.is_symlink():
+            raise VaultError(f"{target} 是捷徑，不寫入。")
+        if target.exists():
+            try:
+                target.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise VaultError(f"{target} 不是 UTF-8，沒有寫入。") from exc
     row = (f"| {date.today().isoformat()} | {_cell(task['project'])} | {_cell(task['sentence'])} | "
            f"{_cell(task['status'])} | {len(task.get('attempts', []))} | {task.get('cost_usd', 0):.2f} |\n")
     with open(log, "a", encoding="utf-8") as handle:
         handle.write(row)
-    note = root / MARKER / "專案" / f"{task['project']}.md"
     note.parent.mkdir(parents=True, exist_ok=True)
     if not note.exists():
         note.write_text(f"# {task['project']}\n\n## 紀錄\n", encoding="utf-8")

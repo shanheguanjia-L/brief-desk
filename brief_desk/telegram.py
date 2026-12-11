@@ -39,7 +39,7 @@ def load(token_file):
         raise TelegramError(f"{path} 不是合法的 JSON。") from exc
     if not data.get("token"):
         raise TelegramError(f"{path} 沒有 token。")
-    if not isinstance(data.get("owner"), int) or data["owner"] <= 0:
+    if type(data.get("owner")) is not int or data["owner"] <= 0:
         raise TelegramError(f"{path} 沒有設 owner（你自己的 Telegram 數字 ID）。沒設就不啟動，"
                             "不然任何人找到你的 bot 都能叫 AI 動手。")
     return data

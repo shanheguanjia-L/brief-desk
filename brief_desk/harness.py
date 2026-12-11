@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import threading
 
@@ -49,6 +50,8 @@ class Store:
     def __init__(self, state_dir):
         self.dir = Path(state_dir) / "tasks"
         self.dir.mkdir(parents=True, exist_ok=True)
+        for folder in (Path(state_dir), self.dir):  # 任務內容可能有你的筆記，只給你自己讀
+            os.chmod(folder, 0o700)
         self.lock = threading.RLock()
 
     def path(self, task_id):
@@ -65,12 +68,15 @@ class Store:
     def save(self, task):
         path = self.path(task["id"])
         temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(task, ensure_ascii=False, indent=1), encoding="utf-8")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(task, handle, ensure_ascii=False, indent=1)
         os.replace(temp, path)
 
     @contextmanager
     def edit(self, task_id):
         """跨行程也安全地改一件任務（服務和命令列可能同時在動）。"""
+        self.path(task_id)  # 先檢查編號，再碰任何檔案（擋路徑穿越）
         with self.lock:
             lock_path = self.dir / f".{task_id}.lock"
             with open(lock_path, "w") as handle:
@@ -118,6 +124,24 @@ class Desk:
                 self._log(task, note)
         return task
 
+    def _claim(self, task_id):
+        """記下現在是哪個行程在跑這件，重啟檢查時才分得出它是真的中斷還是別的行程正在跑。"""
+        with self.store.edit(task_id) as task:
+            task["runner"] = {"pid": os.getpid(), "host": socket.gethostname()}
+
+    @staticmethod
+    def _alive(task):
+        runner = task.get("runner") or {}
+        if runner.get("host") != socket.gethostname() or not runner.get("pid"):
+            return False
+        try:
+            os.kill(runner["pid"], 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
     def _stop_flag(self, task_id):
         return self.state / "stop" / task_id
 
@@ -133,8 +157,14 @@ class Desk:
             result = self.run(provider, mode, cwd, prompt, budget_usd=budget_arg,
                               agent_commands=agent_commands, should_stop=self._should_stop(task_id))
         except providers.ProviderError as exc:
-            cost = exc.args[1] if len(exc.args) > 1 else 0.0
-            self._charge(task_id, provider, cost, provider["kind"] != "claude")
+            cost = exc.args[1] if len(exc.args) > 1 else None
+            if cost is None:  # 逾時之類：不知道實際花多少，用估算值記帳，寧可多算
+                self._charge(task_id, provider, provider["estimated_usd_per_run"], True)
+            else:
+                self._charge(task_id, provider, cost, provider["kind"] != "claude")
+            raise
+        except providers.Stopped:
+            self._charge(task_id, provider, provider["estimated_usd_per_run"], True)
             raise
         self._charge(task_id, provider, result.cost_usd, result.estimated)
         return result
@@ -149,7 +179,7 @@ class Desk:
     def recover(self):
         """服務啟動時：上次跑到一半的任務一律標「中斷」，不自動重跑。"""
         for task in self.store.all():
-            if task["status"] in ACTIVE:
+            if task["status"] in ACTIVE and not self._alive(task):
                 self._set(task["id"], "interrupted", "服務重啟時這件正在跑；結果不確定，等你按「接續」。",
                           interrupted_from=task["status"])
                 self.notify(f"任務 {task['id']} 在服務重啟時中斷了，要繼續請按接續。", task["id"],
@@ -164,7 +194,10 @@ class Desk:
         if not sentence:
             raise TaskError("任務不能是空的。")
         self.project(project_id)
-        task_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+        while True:
+            task_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
+            if not self.store.path(task_id).exists():
+                break
         task = {"id": task_id, "created": now(), "source": source, "sentence": sentence[:4000],
                 "project": project_id, "status": "drafting", "brief": None, "notes_used": [],
                 "notes_skipped": [], "attempts": [], "attempt_limit": self.cfg["roles"]["max_attempts"],
@@ -174,9 +207,15 @@ class Desk:
 
     def draft(self, task_id):
         """讀筆記庫，把一句話整理成清楚的任務。只整理，不動手。"""
+        self._claim(task_id)
         task = self.store.load(task_id)
         project = self.project(task["project"])
-        notes, used, skipped = vault.collect(self.cfg["vault"], task["sentence"], project["id"])
+        try:
+            notes, used, skipped = vault.collect(self.cfg["vault"], task["sentence"], project["id"])
+        except (OSError, vault.VaultError) as exc:
+            task = self._set(task_id, "error", f"讀筆記庫失敗：{exc}")
+            self.notify(f"任務 {task_id} 讀筆記庫失敗：{exc}", task_id, [("重試", "resume"), ("取消", "cancel")])
+            return task
         prompt = BRIEF_PROMPT.format(name=project["name"], notes=notes or "（沒有相關筆記）",
                                      sentence=task["sentence"])
         try:
@@ -185,7 +224,8 @@ class Desk:
         except budget.BudgetExceeded as exc:
             return self._halt_budget(task_id, str(exc))
         except (providers.ProviderError, providers.Stopped) as exc:
-            task = self._set(task_id, "draft_ready", f"整理失敗，會用原句：{exc}", brief=None,
+            self._stop_flag(task_id).unlink(missing_ok=True)
+            task = self._set(task_id, "draft_ready", f"整理失敗或被停止，會用原句：{exc}", brief=None,
                              notes_used=used, notes_skipped=skipped)
             self.notify(self.preview_text(task), task_id, self.preview_buttons(task))
             return task
@@ -216,6 +256,7 @@ class Desk:
 
     # ---- 交出去之後 ---------------------------------------------------------------------
     def dispatch(self, task_id, use_original=False):
+        self._stop_flag(task_id).unlink(missing_ok=True)  # 整理時按的停止，不該影響交出去之後
         with self.store.edit(task_id) as task:
             if task["status"] != "draft_ready":
                 raise TaskError(f"這件現在是「{STATUS_TEXT[task['status']]}」，不能交出去。")
@@ -231,6 +272,7 @@ class Desk:
         """跑完整流程直到「等你合併」或停下。會阻塞，呼叫的人自己決定要不要開執行緒。"""
         with self.slots:
             try:
+                self._claim(task_id)
                 return self._work(task_id, review_only)
             except budget.BudgetExceeded as exc:
                 return self._halt_budget(task_id, str(exc))
@@ -291,8 +333,16 @@ class Desk:
             review_only = False
             self._set(task_id, "checking")
             checks = self._run_checks(project, task["worktree"])
-            self._set(task_id, "reviewing")
-            verdict = self._review(task_id, project, checks)
+            gitops.commit_all(task["worktree"], "brief-desk：自動檢查產生的改動")  # 檢查若改了檔，也要被驗到
+            # 先鎖定「要驗的是哪個提交、長什麼樣子」，驗完再比一次：驗收途中有任何變動就不算數。
+            reviewed = gitops.head(task["worktree"])
+            before = gitops.fingerprint(task["worktree"])
+            self._set(task_id, "reviewing", reviewed_commit=reviewed, fingerprint=before)
+            verdict = self._review(task_id, project, checks, reviewed)
+            if verdict["passed"] and (gitops.fingerprint(task["worktree"]) != before
+                                      or gitops.git(task["worktree"], "rev-parse", task["branch"]) != reviewed):
+                verdict = {**verdict, "passed": False,
+                           "summary": "驗收進行中工作分支被改動，這次驗收不算數。", "problems": ["驗收途中分支有變動"]}
             passed = verdict["passed"]
             with self.store.edit(task_id) as t:
                 t["attempts"].append({"at": now(), "checks": checks, "review": verdict, "passed": passed})
@@ -302,7 +352,8 @@ class Desk:
             feedback = self._feedback(checks, verdict)
 
     def _agent_commands(self, project):
-        return list(project["agent_commands"]) + [" ".join(c) + "*" for c in project["checks"]]
+        # 只放行設定裡寫的完整指令，不加萬用字元。
+        return list(project["agent_commands"]) + [" ".join(c) for c in project["checks"]]
 
     def _run_checks(self, project, cwd):
         results = []
@@ -315,13 +366,13 @@ class Desk:
             results.append({"argv": argv, "ok": code == 0, "code": code, "output": output})
         return results
 
-    def _review(self, task_id, project, checks):
+    def _review(self, task_id, project, checks, reviewed):
         task = self.store.load(task_id)
         check_text = "\n".join(
             f"- {' '.join(c['argv'])}：{'通過' if c['ok'] else '沒過'}（代碼 {c['code']}）\n{c['output'][-1500:]}"
             for c in checks) or "（這個專案沒有設定自動檢查，只能靠你看檔案判斷）"
         prompt = REVIEW_PROMPT.format(task=task["work_prompt"], checks=check_text,
-                                      diff=gitops.diff(project["path"], task["base"], task["branch"]))
+                                      diff=gitops.diff(project["path"], task["base"], reviewed))
         try:
             result = self._call(task_id, "review", "review", task["worktree"], prompt)
         except providers.ProviderError as exc:
@@ -337,10 +388,8 @@ class Desk:
         return "\n".join(parts)[:6000]
 
     def _ready(self, task_id, project, checks):
-        task = self.store.load(task_id)
-        fingerprint = gitops.fingerprint(task["worktree"])
         no_checks = "這個專案沒設自動檢查，只有 AI 驗收。\n" if not checks else ""
-        task = self._set(task_id, "ready", "驗收通過，等你決定要不要合併", fingerprint=fingerprint)
+        task = self._set(task_id, "ready", "驗收通過，等你決定要不要合併")
         if project["auto_merge"] and not project["sensitive"]:
             return self.approve(task_id, auto=True)
         extra = "這是標了「碰錢／正式資料」的專案，請一定要自己看過改動。\n" if project["sensitive"] else ""
@@ -354,7 +403,8 @@ class Desk:
         with self.store.edit(task_id) as task:  # 鎖住再換狀態：同時按兩次合併，只有一次會成功
             if task["status"] != "ready":
                 raise TaskError(f"這件現在是「{STATUS_TEXT[task['status']]}」，不能合併。")
-            if gitops.fingerprint(task["worktree"]) != task.get("fingerprint"):
+            moved = gitops.git(task["worktree"], "rev-parse", task["branch"], check=False) != task.get("reviewed_commit")
+            if moved or gitops.fingerprint(task["worktree"]) != task.get("fingerprint"):
                 task["status"] = "stale"
                 self._log(task, "驗收後工作分支被改過，驗收證據失效，要重新驗收才能合併。")
                 stale = True
@@ -366,7 +416,7 @@ class Desk:
         project = self.project(task["project"])
         tag = f"brief-desk/before-{task_id}"
         try:
-            merged = gitops.merge(project["path"], task["branch"], project["base_branch"], tag,
+            merged = gitops.merge(project["path"], task["reviewed_commit"], project["base_branch"], tag,
                                   f"brief-desk：{task['sentence'][:60]}（任務 {task_id}）")
         except gitops.GitError as exc:
             self._set(task_id, "ready", f"合併沒成功：{exc}")
@@ -392,7 +442,7 @@ class Desk:
 
     def cancel(self, task_id):
         task = self.store.load(task_id)
-        if task["status"] in ACTIVE:
+        if task["status"] in ACTIVE and self._alive(task):
             raise TaskError("這件正在跑，請先按停止。")
         if task["status"] in ("merged", "reverted", "cancelled"):
             raise TaskError(f"這件已經「{STATUS_TEXT[task['status']]}」。")
