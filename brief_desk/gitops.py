@@ -67,12 +67,12 @@ def fingerprint(cwd):
     return head(cwd) + ":" + hashlib.sha256((status + "\n" + pending).encode()).hexdigest()[:16]
 
 
-def overwritten_untracked(repo, commit):
+def overwritten_untracked(repo, commit, base=None):
     """合併 commit 會不會蓋到或刪到主專案裡沒被 git 追蹤的檔（包括被 .gitignore 忽略的，例如 .env）。
 
     git 合併時會直接覆蓋被忽略的檔，所以要自己先擋。比對一律不分大小寫（Mac 預設不分），
     也擋「改動的路徑占掉一個資料夾」（例如新增叫 data 的檔，會刪掉 data/ 底下沒追蹤的檔）。"""
-    base = git(repo, "merge-base", "HEAD", commit)
+    base = base or git(repo, "merge-base", "HEAD", commit)
     changed = [p for p in git(repo, "diff", "--name-only", "-z", "--no-renames", base, commit).split("\0") if p]
     # 巢狀的 git 倉庫會被列成結尾帶 / 的資料夾：去掉 / 當成資料夾處理
     untracked = [p.rstrip("/") for p in git(repo, "ls-files", "--others", "-z").split("\0") if p]
@@ -136,6 +136,11 @@ def revert(repo, base_branch, tag, merge_commit):
         raise GitError(f"先切回 {base_branch} 再還原。")
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         raise GitError("主專案有還沒提交的改動，先處理好再還原。")
+    # 還原會把那次合併改過的路徑改回去：同樣不准蓋到沒被追蹤的檔或你藏起來的本機改動
+    clash = overwritten_untracked(repo, merge_commit, base=f"{merge_commit}^1")
+    if clash:
+        raise GitError("還原會蓋掉主專案裡沒被 git 追蹤的檔案、或你藏起來的本機改動，已拒絕："
+                       + "、".join(clash[:10]) + "。請先把這些檔搬到別處再還原。")
     if head(repo) == merge_commit:
         git(repo, "reset", "-q", "--hard", tag)
         return "reset"

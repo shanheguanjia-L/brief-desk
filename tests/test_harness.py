@@ -179,6 +179,7 @@ class RecoveryTests(Env):
         task = desk.create("加減法", "demo")
         desk.draft(task["id"])
         desk.dispatch(task["id"])
+        desk._release(task["id"])  # 模擬交出去的行程已經不在
         with desk.store.edit(task["id"]) as t:
             t["status"] = "reviewing"
             t.pop("runner", None)
@@ -322,6 +323,7 @@ class ResumeDetailTests(Env):
         task = desk.create("加減法", "demo")
         desk.draft(task["id"])
         desk.dispatch(task["id"])
+        desk._release(task["id"])  # 模擬交出去的那個行程已經不在
         with desk.store.edit(task["id"]) as t:
             t["status"] = "implementing"
             t["runner"] = None

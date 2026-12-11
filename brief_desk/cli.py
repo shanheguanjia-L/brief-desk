@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -306,11 +307,29 @@ def main(argv=None):
             p.add_argument("--original", action="store_true", help="不用整理結果，用原句")
         p.set_defaults(fn=cmd_action, action=name)
     args = parser.parse_args(argv)
+    previous = _hangup_as_interrupt()
     try:
         return args.fn(args)
     except (config.ConfigError, vault.VaultError, telegram.TelegramError) as exc:
         print(exc, file=sys.stderr)
         return 2
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _hangup_as_interrupt():
+    """關掉終端機（SIGHUP）或被要求結束（SIGTERM）時，當成按了 Ctrl-C：
+    正在跑的 AI 會被收掉、任務標成中斷，不會留一個 AI 在背景繼續改檔、花錢。"""
+    previous = {}
+    if threading.current_thread() is not threading.main_thread():
+        return previous
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        previous[sig] = signal.signal(sig, interrupt)
+    return previous
 
 
 if __name__ == "__main__":

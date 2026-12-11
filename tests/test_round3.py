@@ -47,6 +47,7 @@ class RunningLockTests(Env):
         task = desk.create("加減法", "demo")
         desk.draft(task["id"])
         desk.dispatch(task["id"])
+        desk._release(task["id"])  # 模擬交出去的行程已經不在
         with desk.store.edit(task["id"]) as t:
             t["status"] = "implementing"
         proc = self.hold_in_other_process(task["id"])
@@ -180,14 +181,15 @@ class LeakScanRound3Tests(test_providers_cli.LeakScanBypassTests):
         self.assertRegex(done.stderr, r"x\.txt:[23]")
         self.assertNotIn(self.WORD, done.stderr)
 
-    def test_m11_account_name_does_not_collide_and_identity_is_not_a_whitelist(self):
+    def test_m11_public_names_come_from_a_file_not_the_current_identity(self):
         words = Path(self.tmp.name) / "words.txt"
         words.write_text("example corp\n", encoding="utf-8")
-        # 英文字不會把整行黏起來比，所以「去掉空白後剛好是帳號名開頭」不再誤擋
-        self.assertEqual(self.staged("by examplecorp-x\n".encode()), 0)
-        # 現在的 git 身分不再自動變白名單：清單裡的字照樣擋
-        self.git("config", "user.name", "example corp")
-        self.assertEqual(self.staged("by example corp\n".encode()), 1)
+        self.assertEqual(self.staged("by examplecorp-x\n".encode()), 1)   # 黏在一起也抓
+        self.git("config", "user.name", "examplecorp-x")                     # 現在的身分不會自動變白名單
+        self.assertEqual(self.staged("by examplecorp-x\n".encode()), 1)
+        (self.repo / "tools" / "leak_public.txt").write_text("examplecorp-x\n", encoding="utf-8")
+        self.assertEqual(self.staged("by examplecorp-x\n".encode()), 0)   # 寫進公開名字清單才放行
+        self.assertEqual(self.staged("by Example Corp\n".encode()), 1)    # 清單裡的字本身照擋
 
 if __name__ == "__main__":
     unittest.main()

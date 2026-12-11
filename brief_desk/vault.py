@@ -12,6 +12,7 @@ brief-desk 一定要有筆記庫才能啟動：整理任務時讀它，做完寫
 
 from datetime import date
 import fnmatch
+import unicodedata
 from pathlib import Path
 import re
 import shlex
@@ -103,9 +104,10 @@ def _match_prefix(pattern, parts):
 def ignored(rel, patterns):
     """寫法跟 .gitignore 類似：`私人`、`私人/`、`/brief-desk/私人`、`**/私人`、`brief-desk/**/私人`、
     `*.secret.md` 都可以。不分大小寫（Mac 預設不分，寧可多擋）。"""
-    parts = rel.replace("\\", "/").casefold().split("/")
+    # 不分大小寫，也統一 Unicode 寫法（Mac 的檔名常是拆開的組合字）
+    parts = unicodedata.normalize("NFC", rel.replace("\\", "/")).casefold().split("/")
     for raw in patterns:
-        pattern = raw.strip().rstrip("/").casefold()
+        pattern = unicodedata.normalize("NFC", raw.strip().rstrip("/")).casefold()
         if not pattern.strip("/"):
             continue
         if "/" not in pattern.lstrip("/") and not pattern.startswith("/"):

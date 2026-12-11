@@ -45,7 +45,8 @@ class FakeAI:
         self.verdicts = []
         self.cost = 0.1
 
-    def __call__(self, provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), should_stop=None):
+    def __call__(self, provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), should_stop=None,
+                 keep_fds=()):
         self.calls.append({"provider": provider["name"], "mode": mode, "cwd": cwd, "prompt": prompt,
                            "budget": budget_usd})
         if should_stop and should_stop():

@@ -10,6 +10,7 @@ brief-desk 不碰任何登入或金鑰：它只執行你電腦上的 `claude` �
 """
 
 from dataclasses import dataclass
+import atexit
 import json
 import os
 from pathlib import Path
@@ -92,8 +93,19 @@ def _kill(process):
             pass
 
 
+_RUNNING = set()  # 正在跑的 AI 行程；本程式結束（含被關掉終端機）時一起收掉
+
+
+def kill_all():
+    for process in list(_RUNNING):
+        _kill(process)
+
+
+atexit.register(kill_all)
+
+
 def run(provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), should_stop=lambda: False,
-        env=None):
+        env=None, keep_fds=()):
     """執行一次；回傳 Result。should_stop() 變成 True 時立刻停掉並丟出 Stopped。"""
     with tempfile.TemporaryDirectory(prefix="brief-desk-") as scratch:
         out_file = str(Path(scratch) / "last.txt")
@@ -101,42 +113,50 @@ def run(provider, mode, cwd, prompt, *, budget_usd=None, agent_commands=(), shou
         try:
             process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else
                                        subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       text=True, start_new_session=True,
+                                       text=True, start_new_session=True, pass_fds=tuple(keep_fds),
                                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})})
         except OSError as exc:
             raise ProviderError(f"執行不了 {provider['command']}：{exc}") from exc
-        deadline = time.monotonic() + provider.get("timeout", 1800)
-        pending_input = stdin_text
-        while True:
-            try:
-                # 邊等邊讀輸出，免得輸出太多塞住管線；同時能隨時停。
-                stdout, stderr = process.communicate(input=pending_input, timeout=0.3)
-                break
-            except subprocess.TimeoutExpired:
-                pending_input = None
-            except KeyboardInterrupt:  # 命令列按 Ctrl-C：AI 在自己的行程群組裡，要自己收掉
-                _kill(process)
-                raise
-            if should_stop():
-                _kill(process)
-                process.communicate()
-                raise Stopped()
-            if time.monotonic() > deadline:
-                _kill(process)
-                process.communicate()
-                raise ProviderError(f"{provider['name']} 超過 {provider.get('timeout', 1800)} 秒，已停掉。")
-        if provider["kind"] == "claude":
-            try:
-                data = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
-            except (ValueError, IndexError):
-                data = {}
-            cost = float(data.get("total_cost_usd") or 0.0)
-            text = str(data.get("result") or "")
-            if process.returncode != 0 or data.get("is_error") or not text:
-                raise ProviderError(f"{provider['name']} 失敗：{(text or stderr or stdout)[-500:]}", cost)
-            return Result(text, cost, False)
-        text = Path(out_file).read_text(encoding="utf-8") if Path(out_file).exists() else stdout
-        if process.returncode != 0 or not text.strip():
-            raise ProviderError(f"{provider['name']} 失敗：{(stderr or stdout)[-500:]}",
-                                provider["estimated_usd_per_run"])
-        return Result(text, provider["estimated_usd_per_run"], True)
+        _RUNNING.add(process)
+        try:
+            return _wait(process, provider, stdin_text, should_stop, out_file)
+        finally:
+            _RUNNING.discard(process)
+
+
+def _wait(process, provider, stdin_text, should_stop, out_file):
+    deadline = time.monotonic() + provider.get("timeout", 1800)
+    pending_input = stdin_text
+    while True:
+        try:
+            # 邊等邊讀輸出，免得輸出太多塞住管線；同時能隨時停。
+            stdout, stderr = process.communicate(input=pending_input, timeout=0.3)
+            break
+        except subprocess.TimeoutExpired:
+            pending_input = None
+        except (KeyboardInterrupt, SystemExit):  # Ctrl-C 或被關掉：AI 在自己的行程群組裡，要自己收掉
+            _kill(process)
+            raise
+        if should_stop():
+            _kill(process)
+            process.communicate()
+            raise Stopped()
+        if time.monotonic() > deadline:
+            _kill(process)
+            process.communicate()
+            raise ProviderError(f"{provider['name']} 超過 {provider.get('timeout', 1800)} 秒，已停掉。")
+    if provider["kind"] == "claude":
+        try:
+            data = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
+        except (ValueError, IndexError):
+            data = {}
+        cost = float(data.get("total_cost_usd") or 0.0)
+        text = str(data.get("result") or "")
+        if process.returncode != 0 or data.get("is_error") or not text:
+            raise ProviderError(f"{provider['name']} 失敗：{(text or stderr or stdout)[-500:]}", cost)
+        return Result(text, cost, False)
+    text = Path(out_file).read_text(encoding="utf-8") if Path(out_file).exists() else stdout
+    if process.returncode != 0 or not text.strip():
+        raise ProviderError(f"{provider['name']} 失敗：{(stderr or stdout)[-500:]}",
+                            provider["estimated_usd_per_run"])
+    return Result(text, provider["estimated_usd_per_run"], True)

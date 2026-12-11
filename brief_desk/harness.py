@@ -186,8 +186,11 @@ class Desk:
         provider = self.provider(role)
         budget_arg = left if provider["kind"] == "claude" else None
         try:
+            # 把鎖也交給 AI 行程：就算這個行程意外結束，AI 還在跑時鎖也不會放掉，不會被接續成兩份
+            held = self._held.get(task_id)
             result = self.run(provider, mode, cwd, prompt, budget_usd=budget_arg,
-                              agent_commands=agent_commands, should_stop=self._should_stop(task_id))
+                              agent_commands=agent_commands, should_stop=self._should_stop(task_id),
+                              keep_fds=(held.fileno(),) if held else ())
         except providers.ProviderError as exc:
             cost = exc.args[1] if len(exc.args) > 1 else None
             if cost is None:  # 逾時之類：不知道實際花多少，用估算值記帳，寧可多算
@@ -195,7 +198,7 @@ class Desk:
             else:
                 self._charge(task_id, provider, cost, provider["kind"] != "claude")
             raise
-        except (providers.Stopped, KeyboardInterrupt):  # 被停止或 Ctrl-C：不知道花了多少，用估算值記帳
+        except (providers.Stopped, KeyboardInterrupt, SystemExit):  # 被停止或 Ctrl-C：不知道花了多少，用估算值記帳
             self._charge(task_id, provider, provider["estimated_usd_per_run"], True)
             raise
         self._charge(task_id, provider, result.cost_usd, result.estimated)
@@ -294,6 +297,16 @@ class Desk:
 
     # ---- 交出去之後 ---------------------------------------------------------------------
     def dispatch(self, task_id, use_original=False):
+        """交出去：從這一刻起就拿著「正在跑」鎖（排隊中也算），接著要呼叫 work()，work 結束時放鎖。"""
+        mine = self._claim(task_id)
+        try:
+            return self._dispatch(task_id, use_original)
+        except BaseException:
+            if mine:
+                self._release(task_id)
+            raise
+
+    def _dispatch(self, task_id, use_original):
         self._stop_flag(task_id).unlink(missing_ok=True)  # 整理時按的停止，不該影響交出去之後
         with self.store.edit(task_id) as task:
             if task["status"] != "draft_ready":
@@ -307,25 +320,32 @@ class Desk:
         return task_id
 
     def work(self, task_id, review_only=False):
-        """跑完整流程直到「等你合併」或停下。會阻塞，呼叫的人自己決定要不要開執行緒。"""
-        with self.slots:
-            self._claim(task_id)
-            try:
-                return self._work(task_id, review_only)
-            except budget.BudgetExceeded as exc:
-                return self._halt_budget(task_id, str(exc))
-            except providers.Stopped:
-                self._stop_flag(task_id).unlink(missing_ok=True)
-                task = self._set(task_id, "stopped", "已停止；工作分支和紀錄都保留。")
-                self.notify(f"任務 {task_id} 已停止。工作分支保留，要繼續請按接續。", task_id,
-                            [("接續", "resume"), ("取消", "cancel")])
-                return task
-            except (gitops.GitError, providers.ProviderError, OSError) as exc:
-                task = self._set(task_id, "error", f"出錯：{exc}")
-                self.notify(f"任務 {task_id} 出錯：{exc}", task_id, [("接續", "resume"), ("取消", "cancel")])
-                return task
-            finally:
-                self._release(task_id)
+        """跑完整流程直到「等你合併」或停下。會阻塞，呼叫的人自己決定要不要開執行緒。
+
+        要先 dispatch() 或 resume()（任務是「排隊中」）。鎖在排隊時就拿著，所以排隊中的任務
+        別人不能再接續一次；排隊時被取消，輪到它時就直接結束。"""
+        self._claim(task_id)
+        try:
+            with self.slots:
+                task = self.store.load(task_id)
+                if task["status"] != "queued":  # 排隊時被取消，或已經被別的呼叫做完
+                    return task
+                try:
+                    return self._work(task_id, review_only)
+                except budget.BudgetExceeded as exc:
+                    return self._halt_budget(task_id, str(exc))
+                except providers.Stopped:
+                    self._stop_flag(task_id).unlink(missing_ok=True)
+                    task = self._set(task_id, "stopped", "已停止；工作分支和紀錄都保留。")
+                    self.notify(f"任務 {task_id} 已停止。工作分支保留，要繼續請按接續。", task_id,
+                                [("接續", "resume"), ("取消", "cancel")])
+                    return task
+                except (gitops.GitError, providers.ProviderError, OSError) as exc:
+                    task = self._set(task_id, "error", f"出錯：{exc}")
+                    self.notify(f"任務 {task_id} 出錯：{exc}", task_id, [("接續", "resume"), ("取消", "cancel")])
+                    return task
+        finally:
+            self._release(task_id)
 
     def _halt_budget(self, task_id, message):
         task = self._set(task_id, "budget_stopped", message)
@@ -497,6 +517,14 @@ class Desk:
         return task
 
     def revert(self, task_id):
+        mine = self._claim(task_id)  # 同時按兩次還原，只有一次會做
+        try:
+            return self._revert(task_id)
+        finally:
+            if mine:
+                self._release(task_id)
+
+    def _revert(self, task_id):
         task = self.store.load(task_id)
         if task["status"] != "merged":
             raise TaskError("只有已合併的任務能還原。")
@@ -508,12 +536,15 @@ class Desk:
         return task
 
     def cancel(self, task_id):
-        task = self.store.load(task_id)
-        if task["status"] in ACTIVE and self._alive(task):
-            raise TaskError("這件正在跑，請先按停止。")
-        if task["status"] in ("merged", "reverted", "cancelled", "no_change"):
-            raise TaskError(f"這件已經「{STATUS_TEXT[task['status']]}」。")
-        return self._set(task_id, "cancelled", "已取消；工作分支保留，沒有刪任何東西。")
+        with self.store.edit(task_id) as task:  # 鎖住再換狀態，work 輪到它時看到「已取消」就不做
+            status = task["status"]
+            if status in ACTIVE and status != "queued" and self._alive(task):
+                raise TaskError("這件正在跑，請先按停止。")
+            if status in ("merged", "reverted", "cancelled", "no_change"):
+                raise TaskError(f"這件已經「{STATUS_TEXT[status]}」。")
+            task["status"] = "cancelled"
+            self._log(task, "已取消；工作分支保留，沒有刪任何東西。")
+        return self.store.load(task_id)
 
     def stop(self, task_id):
         task = self.store.load(task_id)
@@ -532,10 +563,23 @@ class Desk:
 
         回傳下一步：work（繼續做）、review（只重新驗收）、draft（回到確認整理結果）、
         merged／ready（合併到一半中斷，已查清楚結果）。"""
+        if task_id in self._held:
+            raise TaskError("這件正在跑或排隊中，不能再接續一次。")
+        self._claim(task_id)  # 拿得到鎖＝沒有任何行程（包括 AI 本身）在跑它；拿不到會直接報錯
+        try:
+            next_step = self._resume(task_id)
+        except BaseException:
+            self._release(task_id)
+            raise
+        if next_step not in ("work", "review"):
+            self._release(task_id)
+        return next_step
+
+    def _resume(self, task_id):
         self._stop_flag(task_id).unlink(missing_ok=True)  # 舊的停止要求不能影響這次
         with self.store.edit(task_id) as task:
             status = task["status"]
-            if status in ACTIVE and not self._alive(task):  # 跑它的行程已經不在（當機、被關掉）
+            if status in ACTIVE:  # 我們拿到了鎖，表示跑它的行程已經不在（當機、被關掉）
                 task["interrupted_from"] = status
                 status = task["status"] = "interrupted"
             if status not in ("interrupted", "stopped", "error", "failed", "stale"):

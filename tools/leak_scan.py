@@ -123,17 +123,19 @@ def blocked_type(name):
     return name.casefold().endswith(BLOCKED_TYPES)
 
 
-def load_public_names():
+def load_public_names(raw=False):
     """倉庫本來就公開的名字（例如作者帳號），拆字比對時先拿掉，避免跟清單裡的字巧合撞到。
     放在 tools/leak_public.txt，一行一個；改這個檔要經過審查。"""
     path = ROOT / "tools" / "leak_public.txt"
     if not path.exists():
         return []
     lines = path.read_text(encoding="utf-8").splitlines()
-    return [squeeze(x) for x in lines if x.strip() and not x.startswith("#") and len(squeeze(x)) >= 5]
+    names = [x.strip() for x in lines if x.strip() and not x.startswith("#") and len(squeeze(x)) >= 5]
+    return [x.casefold() for x in names] if raw else [squeeze(x) for x in names]
 
 
-PUBLIC_NAMES = []
+PUBLIC_NAMES = []  # 拿掉空白標點後的寫法（中文比對用）
+PUBLIC_RAW = []    # 原樣、不分大小寫（英文詞比對用）
 _TAG = re.compile(r"<[^>]{0,200}>")
 
 
@@ -142,38 +144,63 @@ def _has_cjk(text):
 
 
 def loose_patterns(words):
-    """寬鬆比對要用的樣式。
+    """寬鬆比對要用的資料。
     中文字（3 字以上）：拿掉空白、標點、標籤後比，正寫和倒寫。中文不靠空白分詞，不太會巧合撞到。
-    英文字（5 個字母以上）：只比「每個字母之間都有分隔」（H-e-l-l-o、H e l l o）、整行倒寫、ROT13；
-    不把整行黏起來比，因為兩個普通英文字黏在一起很容易剛好拼出清單裡的字。"""
-    cjk, spaced, plain = [], [], []
+    英文字（3 個字母以上）：把一行切成一個個完整的英數「詞」，看連續幾個完整的詞接起來是不是剛好
+    等於清單裡的字（Acme Widgets、Acme-Widgets、A-c-m-e、拆成兩行都算），正寫、倒寫、ROT13 各比一次。
+    只接「完整的詞」，所以兩個普通英文字的頭尾不會巧合拼出清單裡的字。"""
+    cjk, ascii_words = [], set()
     for word in words:
         flat = squeeze(word)
         if _has_cjk(word):
             if len(flat) >= 3:
                 cjk.append(flat)
-        elif len(flat) >= 5:
-            spaced.append(re.compile(r"[\W_]+".join(re.escape(ch) for ch in flat), re.I))
-            plain.append(flat)
-    return cjk, spaced, plain
+        elif len(flat) >= 3:
+            ascii_words.add(flat)
+    longest = max((len(w) for w in ascii_words), default=0)
+    return cjk, ascii_words, longest
+
+
+_TOKEN = re.compile(r"[0-9a-z]+")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _token_run_hit(tokens, wanted, longest):
+    for i in range(len(tokens)):
+        joined = ""
+        for token in tokens[i:]:
+            joined += token
+            if len(joined) > longest:
+                break
+            if joined in wanted:
+                return True
+    return False
 
 
 def loose_hits(text, patterns):
     """回傳命中的行號（一次看相鄰兩行，抓被拆成兩行的字）。"""
-    cjk, spaced, plain = patterns
+    cjk, ascii_words, longest = patterns
     lines = text.splitlines() or [text]
     hits = set()
     for number, line in enumerate(lines, 1):
-        window = line + (lines[number] if number < len(lines) else "")
-        clean = unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", _TAG.sub("", html.unescape(window))))
-        flat = squeeze(clean)
-        for public in PUBLIC_NAMES:
-            flat = flat.replace(public, "")
-        low = clean.casefold()
-        if any(w in flat or w in flat[::-1] for w in cjk) \
-                or any(p.search(clean) for p in spaced) \
-                or any(w in low[::-1] or w in codecs.encode(low, "rot13") for w in plain):
-            hits.add(number)
+        window = line + "\n" + (lines[number] if number < len(lines) else "")
+        clean = unicodedata.normalize("NFKC", _ZERO_WIDTH.sub("", _TAG.sub(" ", html.unescape(window))))
+        if cjk:
+            flat = squeeze(clean)
+            for public in PUBLIC_NAMES:
+                flat = flat.replace(public, "")
+            if any(w in flat or w in flat[::-1] for w in cjk):
+                hits.add(number)
+                continue
+        if ascii_words:
+            text_for_tokens = _CAMEL.sub(" ", clean).casefold()
+            for public in PUBLIC_RAW:  # 倉庫本來就公開的名字整段拿掉
+                text_for_tokens = text_for_tokens.replace(public, " ")
+            tokens = _TOKEN.findall(text_for_tokens)
+            rot = [codecs.encode(t, "rot13") for t in tokens]
+            backward = [t[::-1] for t in reversed(tokens)]
+            if any(_token_run_hit(ts, ascii_words, longest) for ts in (tokens, rot, backward)):
+                hits.add(number)
     return hits
 
 
@@ -206,6 +233,7 @@ def main(argv):
     problems = set()
     identity = git("config", "user.email").decode().strip() + " " + git("config", "user.name").decode().strip()
     PUBLIC_NAMES.extend(load_public_names())
+    PUBLIC_RAW.extend(load_public_names(raw=True))
     check_blob("git 身分", identity.encode(), words, problems, secrets=False)
 
     if "--message" in argv:
@@ -215,7 +243,7 @@ def main(argv):
         for commit in filter(None, git("rev-list", "--all").decode().split()):
             meta = git("show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit)
             check_blob(f"提交 {commit[:8]} 的作者或訊息", meta, words, problems)
-            files = git("show", "--name-only", "--format=", commit).decode().split("\n")
+            files = git("show", "--name-only", "-z", "--format=", commit).decode("utf-8", "replace").split("\0")
             if any(blocked_type(f) for f in files):
                 problems.add(f"提交 {commit[:8]}：含有掃不到內容的檔案類型（PDF、Office、壓縮檔），作品倉庫不准放")
             check_blob(f"提交 {commit[:8]} 的檔名", "\n".join(files).encode(), words, problems)
