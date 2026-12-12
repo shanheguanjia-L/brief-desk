@@ -69,6 +69,7 @@ class Round8Tests(Env):
         with desk.store.edit(task["id"]) as t:
             t["cost_usd"], t["cost_estimated"] = 0, False  # 模擬任務檔沒記到
         usd, estimated = desk.ledger.task_cost(task["id"])
+        self.assertIn(f"{usd:.2f} 美元（含估算）", self.notes[-1][0])
         row = [r for r in desk.summary() if r["id"] == task["id"]][0]
         self.assertEqual((row["cost_usd"], row["cost_estimated"]), (usd, True))
         desk.approve(task["id"])
