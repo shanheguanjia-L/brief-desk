@@ -3,3 +3,7 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# 作品帳號管理迴圈補上的基本項目
+.env
+.DS_Store
